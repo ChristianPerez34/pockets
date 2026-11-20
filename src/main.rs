@@ -1136,6 +1136,11 @@ impl Shell {
             // Keep the project picker on the entry's project so saving writes
             // back to the same project.
             self.selected_project_id = Some(entry.project_id);
+            self.selected_client_id = self
+                .projects
+                .iter()
+                .find(|project| project.id == entry.project_id)
+                .map(|project| project.client_id);
             self.refresh();
             let end = entry.end_at.unwrap_or(entry.start_at);
             self.editing_entry = Some(id);
