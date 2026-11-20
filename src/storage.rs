@@ -521,6 +521,18 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// All entries across projects, newest first. Used by the Time page for the
+    /// day-grouped history and the Today / Week / Unbilled summary.
+    pub fn list_all_entries(&self) -> Result<Vec<TimeEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, description, start_at, end_at, billable, invoice_id
+             FROM time_entries
+             ORDER BY start_at DESC",
+        )?;
+        let rows = stmt.query_map([], row_to_entry)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     // ----- milestones -----
 
     pub fn add_milestone(&self, project_id: Id, name: &str, amount_cents: i64) -> Result<Id> {

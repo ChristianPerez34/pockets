@@ -62,6 +62,7 @@ struct Shell {
     clients: Vec<storage::Client>,
     projects: Vec<domain::Project>,
     entries: Vec<domain::TimeEntry>,
+    all_entries: Vec<domain::TimeEntry>,
     milestones: Vec<domain::Milestone>,
     invoices: Vec<storage::Invoice>,
     invoice_document: Option<storage::InvoiceDocument>,
@@ -199,6 +200,7 @@ impl Shell {
             clients: Vec::new(),
             projects: Vec::new(),
             entries: Vec::new(),
+            all_entries: Vec::new(),
             milestones: Vec::new(),
             invoices: Vec::new(),
             invoice_document: None,
@@ -238,6 +240,7 @@ impl Shell {
             self.clients.clear();
             self.projects.clear();
             self.entries.clear();
+            self.all_entries.clear();
             self.milestones.clear();
             self.invoices.clear();
             self.invoice_document = None;
@@ -295,7 +298,12 @@ impl Shell {
         }
 
         self.entries.clear();
+        self.all_entries.clear();
         self.milestones.clear();
+        match store.list_all_entries() {
+            Ok(items) => self.all_entries = items,
+            Err(error) => problems.push(format!("time entries: {error}")),
+        }
         if let Some(project_id) = self.selected_project_id {
             match store.list_entries(project_id) {
                 Ok(items) => self.entries = items,
@@ -393,12 +401,10 @@ impl Shell {
         {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let pasted: String = text.replace(['\n', '\r'], " ").into();
-                let pasted: String =
-                    pasted.chars().filter(|c| !c.is_control()).collect();
+                let pasted: String = pasted.chars().filter(|c| !c.is_control()).collect();
                 if !pasted.is_empty() {
                     let cursor = self.text_cursor;
-                    self.text_cursor =
-                        insert_text_at(self.field_value_mut(field), cursor, &pasted);
+                    self.text_cursor = insert_text_at(self.field_value_mut(field), cursor, &pasted);
                     cx.notify();
                 }
             }
@@ -638,6 +644,34 @@ impl Shell {
             .find(|project| project.id == id)
             .map(|project| project.name.clone())
             .unwrap_or_else(|| format!("Project {id}"))
+    }
+
+    fn project_rate_label(&self, id: domain::Id) -> String {
+        match self.projects.iter().find(|project| project.id == id) {
+            Some(project) => match project.billing {
+                domain::BillingType::Hourly => format!(
+                    "hourly at {} / hour",
+                    format_money(project.hourly_rate_cents, &self.currency)
+                ),
+                domain::BillingType::FixedPrice => "fixed price".to_string(),
+            },
+            None => "unknown rate".to_string(),
+        }
+    }
+
+    /// Billable value for a stopped hourly entry, used by the day-grouped
+    /// history. Returns `None` for running, non-billable, invoiced, or
+    /// fixed-price entries.
+    fn entry_amount_cents(&self, entry: &domain::TimeEntry) -> Option<i64> {
+        if !entry.billable || entry.is_invoiced() {
+            return None;
+        }
+        let seconds = entry.duration_seconds()?;
+        let project = self.projects.iter().find(|p| p.id == entry.project_id)?;
+        if project.billing != domain::BillingType::Hourly {
+            return None;
+        }
+        domain::amount_for_seconds(seconds, project.hourly_rate_cents).ok()
     }
 
     fn save_settings(&mut self) {
@@ -1095,10 +1129,14 @@ impl Shell {
     }
 
     fn begin_edit_entry(&mut self, id: domain::Id) {
-        if let Some(entry) = self.entries.iter().find(|item| item.id == id).cloned() {
+        if let Some(entry) = self.all_entries.iter().find(|item| item.id == id).cloned() {
             if entry.is_running() || entry.is_invoiced() {
                 return;
             }
+            // Keep the project picker on the entry's project so saving writes
+            // back to the same project.
+            self.selected_project_id = Some(entry.project_id);
+            self.refresh();
             let end = entry.end_at.unwrap_or(entry.start_at);
             self.editing_entry = Some(id);
             self.manual_description = entry.description;
@@ -1809,26 +1847,109 @@ impl Shell {
     }
 
     fn time_content(&self, cx: &Context<Self>) -> impl IntoElement {
-        let mut project_rows = div().flex().flex_col().gap_2();
-        for project in &self.projects {
-            let label = format!(
-                "{} · {}",
-                project.name,
-                self.client_label(project.client_id)
-            );
-            project_rows = project_rows.child(self.project_button(project.id, label, cx));
+        let now = storage::now_unix();
+        let summary = domain::TimeSummary::summarize(&self.all_entries, &self.projects, now)
+            .unwrap_or_default();
+        let summary_card = div()
+            .flex()
+            .gap_3()
+            .child(format!("Today {}", format_duration(summary.today_seconds)))
+            .child(format!(
+                "Last 7 days {}",
+                format_duration(summary.week_seconds)
+            ))
+            .child(format!(
+                "Unbilled {} ({})",
+                format_duration(summary.unbilled_seconds),
+                format_money(summary.unbilled_cents, &self.currency)
+            ));
+
+        // Client-grouped picker so the timer target carries its billing
+        // context (Bonsai pattern: Project with client + rate at start time).
+        let mut picker = div().flex().flex_col().gap_3();
+        for client in &self.clients {
+            let mut rows = div().flex().flex_col().gap_2();
+            let mut has_projects = false;
+            for project in self.projects.iter().filter(|p| p.client_id == client.id) {
+                has_projects = true;
+                let rate = match project.billing {
+                    domain::BillingType::Hourly => format!(
+                        "hourly at {} / hour",
+                        format_money(project.hourly_rate_cents, &self.currency)
+                    ),
+                    domain::BillingType::FixedPrice => "fixed price".to_string(),
+                };
+                let label = format!(
+                    "{}{} · {}",
+                    if self.selected_project_id == Some(project.id) {
+                        "✓  "
+                    } else {
+                        ""
+                    },
+                    project.name,
+                    rate
+                );
+                rows = rows.child(self.project_button(project.id, label, cx));
+            }
+            if has_projects {
+                picker = picker.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(client.name.clone())
+                        .child(rows),
+                );
+            }
         }
+        let project_selection = if self.projects.is_empty() {
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child("Create a project before recording time.")
+                .child(self.action_button(Page::Projects, "Go to projects", cx))
+        } else {
+            picker
+        };
+
+        let selected_target = match self.selected_project_id {
+            Some(id) => {
+                let project = self.projects.iter().find(|p| p.id == id);
+                match project {
+                    Some(project) => format!(
+                        "For: {} · {} ({})",
+                        self.client_label(project.client_id),
+                        project.name,
+                        self.project_rate_label(id)
+                    ),
+                    None => "For: selected project is no longer available".to_string(),
+                }
+            }
+            None => "For: no project selected".to_string(),
+        };
         let timer_panel = if let Some(timer) = &self.running_timer {
             div()
                 .flex()
                 .flex_col()
                 .gap_2()
                 .child(format!(
-                    "Timer running on {} · {} · started {} UTC · elapsed {}",
+                    "● Running on {} · {} · {}",
+                    self.client_label(
+                        self.projects
+                            .iter()
+                            .find(|p| p.id == timer.project_id)
+                            .map(|p| p.client_id)
+                            .unwrap_or(-1)
+                    ),
                     self.project_label(timer.project_id),
-                    display_description(&timer.description),
+                    display_description(&timer.description)
+                ))
+                .child(format!(
+                    "Started {} UTC · elapsed {} · {}",
                     format_timestamp_utc(timer.start_at),
-                    format_duration(storage::now_unix() - timer.start_at)
+                    format_duration(now.saturating_sub(timer.start_at).max(0)),
+                    self.project_rate_label(timer.project_id)
                 ))
                 .child("The elapsed display updates when you refresh or take an action.")
                 .child(
@@ -1849,6 +1970,7 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap_2()
+                .child(selected_target)
                 .child(self.text_field("What are you working on?", Field::TimerDescription, cx))
                 .child(
                     div()
@@ -1910,49 +2032,84 @@ impl Shell {
                     ),
             );
 
-        let mut entry_rows = div().flex().flex_col().gap_2();
-        for entry in &self.entries {
-            let duration = entry
-                .duration_seconds()
-                .map(format_duration)
-                .unwrap_or_else(|| "running".to_string());
-            let invoiced = if entry.is_invoiced() {
-                format!("invoiced #{}", entry.invoice_id.unwrap_or_default())
-            } else if entry.billable {
-                "billable · unbilled".to_string()
-            } else {
-                "non-billable".to_string()
-            };
-            let mut row = div().flex().gap_2().child(format!(
-                "{} · {} · {} · {}",
-                display_description(&entry.description),
-                format_timestamp_utc(entry.start_at),
-                duration,
-                invoiced
-            ));
-            if !entry.is_running() && !entry.is_invoiced() {
-                let id = entry.id;
-                row = row.child(div().p_2().bg(rgb(0xe7e5e4)).child("Edit").on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.begin_edit_entry(id);
-                        cx.notify();
-                    }),
-                ));
+        // Day-grouped history across all projects (Toggl/Remote pattern).
+        // The running timer lives in the panel above, so it is excluded here.
+        let today = domain::iso_date_from_unix(now);
+        let yesterday = domain::add_days(&today, -1).unwrap_or_default();
+        let mut groups: Vec<(String, Vec<&domain::TimeEntry>)> = Vec::new();
+        for entry in self.all_entries.iter().filter(|e| !e.is_running()) {
+            let day = domain::iso_date_from_unix(entry.start_at);
+            match groups.last_mut() {
+                Some((last_day, items)) if *last_day == day => items.push(entry),
+                _ => groups.push((day, vec![entry])),
             }
-            entry_rows = entry_rows.child(row);
         }
-
-        let project_selection = if self.projects.is_empty() {
-            div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child("Create a project before recording time.")
-                .child(self.action_button(Page::Projects, "Go to projects", cx))
-        } else {
-            project_rows
-        };
+        let mut history = div().flex().flex_col().gap_3();
+        for (day, items) in &groups {
+            let day_total: i64 = items
+                .iter()
+                .filter_map(|e| e.duration_seconds())
+                .fold(0_i64, i64::saturating_add);
+            let header = if *day == today {
+                format!("Today · {day} · {}", format_duration(day_total))
+            } else if *day == yesterday {
+                format!("Yesterday · {day} · {}", format_duration(day_total))
+            } else {
+                format!("{day} · {}", format_duration(day_total))
+            };
+            let mut rows = div().flex().flex_col().gap_2();
+            for entry in items {
+                let duration = entry
+                    .duration_seconds()
+                    .map(format_duration)
+                    .unwrap_or_else(|| "running".to_string());
+                let time_range = match entry.end_at {
+                    Some(end) => format!(
+                        "{}–{}",
+                        format_time_utc(entry.start_at),
+                        format_time_utc(end)
+                    ),
+                    None => format_time_utc(entry.start_at),
+                };
+                let amount = self
+                    .entry_amount_cents(entry)
+                    .map(|cents| format!(" · {}", format_money(cents, &self.currency)))
+                    .unwrap_or_default();
+                let status = if entry.is_invoiced() {
+                    format!("invoiced #{}", entry.invoice_id.unwrap_or_default())
+                } else if entry.billable {
+                    "billable · unbilled".to_string()
+                } else {
+                    "non-billable".to_string()
+                };
+                let project = self.projects.iter().find(|p| p.id == entry.project_id);
+                let context = match project {
+                    Some(project) => format!(
+                        "{} · {}",
+                        self.client_label(project.client_id),
+                        project.name
+                    ),
+                    None => format!("Project {}", entry.project_id),
+                };
+                let mut row = div().flex().gap_2().child(format!(
+                    "{} · {context} · {time_range} · {duration}{amount} · {status}",
+                    display_description(&entry.description),
+                ));
+                if !entry.is_running() && !entry.is_invoiced() {
+                    let id = entry.id;
+                    row = row.child(div().p_2().bg(rgb(0xe7e5e4)).child("Edit").on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.begin_edit_entry(id);
+                            cx.notify();
+                        }),
+                    ));
+                }
+                rows = rows.child(row);
+            }
+            history = history.child(div().flex().flex_col().gap_2().child(header).child(rows));
+        }
+        let stopped_count = self.all_entries.iter().filter(|e| !e.is_running()).count();
 
         div()
             .flex()
@@ -1966,8 +2123,8 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child("Choose a project")
-                    .child(project_selection)
+                    .child("Summary")
+                    .child(summary_card)
                     .child("Time is stored in UTC."),
             )
             .child(
@@ -1993,6 +2150,17 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap_3()
+                    .child("Choose a project")
+                    .child(project_selection),
+            )
+            .child(
+                div()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(rgb(0xffffff))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
                     .child("Add manual time")
                     .child(manual_form),
             )
@@ -2004,13 +2172,13 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(format!("Time entries · {}", self.entries.len()))
-                    .child(if self.entries.is_empty() {
-                        "No time entries for this project yet.".to_string()
+                    .child(format!("History · {stopped_count}"))
+                    .child(if stopped_count == 0 {
+                        "No time entries yet. Start the timer or add manual time.".to_string()
                     } else {
-                        "History for the selected project".to_string()
+                        "Grouped by day across all projects".to_string()
                     })
-                    .child(entry_rows)
+                    .child(history)
                     .child("Invoiced entries are locked. Cancel a draft invoice to release its entries.")
                     .child(
                         div()
@@ -2997,6 +3165,73 @@ mod shell_tests {
         assert_eq!(app.selected_client_id, Some(first));
         assert_eq!(app.selected_client_id, app.clients.first().map(|c| c.id));
         assert!(app.clients.iter().any(|c| c.id == second));
+    }
+
+    #[test]
+    fn time_history_spans_projects_and_reports_lifetime_unbilled() {
+        let mut app = shell();
+        app.business_name = "Acme Studio".to_string();
+        app.save_settings();
+
+        app.client_name = "Northwind".to_string();
+        app.save_client();
+        app.project_name = "Website".to_string();
+        app.project_rate = "100.00".to_string();
+        app.create_project();
+        let first_project = app.selected_project_id.expect("first project");
+
+        app.client_name = "Contoso".to_string();
+        app.save_client();
+        app.project_name = "Logo".to_string();
+        app.project_rate = "200.00".to_string();
+        app.create_project();
+        let second_project = app.selected_project_id.expect("second project");
+        assert_ne!(first_project, second_project);
+
+        // One hour on the first project, two hours on the second.
+        app.selected_project_id = Some(first_project);
+        app.manual_description = "Design".to_string();
+        app.manual_date = "2024-03-04".to_string();
+        app.manual_start = "09:00".to_string();
+        app.manual_end_date = "2024-03-04".to_string();
+        app.manual_end = "10:00".to_string();
+        app.manual_billable = true;
+        app.save_manual_entry();
+        assert!(app.error.is_none(), "{}", error_text(&app));
+
+        app.selected_project_id = Some(second_project);
+        app.refresh();
+        app.manual_description = "Branding".to_string();
+        app.manual_date = "2024-03-05".to_string();
+        app.manual_start = "09:00".to_string();
+        app.manual_end_date = "2024-03-05".to_string();
+        app.manual_end = "11:00".to_string();
+        app.manual_billable = true;
+        app.save_manual_entry();
+        assert!(app.error.is_none(), "{}", error_text(&app));
+
+        // The per-project list still scopes to the selection, but the Time
+        // page history and summary see both projects.
+        assert_eq!(app.entries.len(), 1);
+        assert_eq!(app.all_entries.len(), 2);
+
+        let now = domain::iso_date_to_unix_seconds("2024-03-06").unwrap();
+        let summary = domain::TimeSummary::summarize(&app.all_entries, &app.projects, now).unwrap();
+        assert_eq!(summary.unbilled_seconds, 3_600 + 7_200);
+        // 1h at 100.00 plus 2h at 200.00.
+        assert_eq!(summary.unbilled_cents, 10_000 + 40_000);
+
+        // Editing a row from the other project retargets the picker so the
+        // save writes back to the right project.
+        let other = app
+            .all_entries
+            .iter()
+            .find(|entry| entry.project_id == first_project)
+            .expect("first project entry")
+            .id;
+        app.begin_edit_entry(other);
+        assert_eq!(app.editing_entry, Some(other));
+        assert_eq!(app.selected_project_id, Some(first_project));
     }
 }
 
