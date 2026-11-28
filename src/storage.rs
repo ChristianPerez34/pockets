@@ -399,7 +399,8 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, project_id, description, start_at, end_at, billable, invoice_id
+                "SELECT id, project_id, description, start_at, end_at, billable, invoice_id,
+                        NULL AS billed_cents
                  FROM time_entries WHERE end_at IS NULL",
                 [],
                 row_to_entry,
@@ -504,7 +505,8 @@ impl Store {
     pub fn get_entry(&self, id: Id) -> Result<TimeEntry> {
         self.conn
             .query_row(
-                "SELECT id, project_id, description, start_at, end_at, billable, invoice_id
+                "SELECT id, project_id, description, start_at, end_at, billable, invoice_id,
+                        NULL AS billed_cents
                  FROM time_entries WHERE id = ?1",
                 [id],
                 row_to_entry,
@@ -516,23 +518,17 @@ impl Store {
             })
     }
 
-    pub fn list_entries(&self, project_id: Id) -> Result<Vec<TimeEntry>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, description, start_at, end_at, billable, invoice_id
-             FROM time_entries WHERE project_id = ?1
-             ORDER BY start_at DESC",
-        )?;
-        let rows = stmt.query_map([project_id], row_to_entry)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
     /// All entries across projects, newest first. Used by the Time page for the
     /// day-grouped history and the Today / Week / Unbilled summary.
     pub fn list_all_entries(&self) -> Result<Vec<TimeEntry>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, description, start_at, end_at, billable, invoice_id
-             FROM time_entries
-             ORDER BY start_at DESC",
+            "SELECT t.id, t.project_id, t.description, t.start_at, t.end_at, t.billable, t.invoice_id,
+                    (SELECT l.amount_cents FROM invoice_lines l
+                     WHERE l.invoice_id = t.invoice_id
+                       AND l.source_kind = 'time_entry'
+                       AND l.source_id = t.id) AS billed_cents
+             FROM time_entries t
+             ORDER BY t.start_at DESC",
         )?;
         let rows = stmt.query_map([], row_to_entry)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1117,7 +1113,8 @@ fn query_project(conn: &Connection, id: Id) -> Result<Project> {
 
 fn unbilled_entries(conn: &Connection, project_id: Id) -> Result<Vec<TimeEntry>> {
     let mut stmt = conn.prepare(
-        "SELECT id, project_id, description, start_at, end_at, billable, invoice_id
+        "SELECT id, project_id, description, start_at, end_at, billable, invoice_id,
+                NULL AS billed_cents
          FROM time_entries
          WHERE project_id = ?1 AND invoice_id IS NULL AND end_at IS NOT NULL
          ORDER BY start_at",
@@ -1162,6 +1159,7 @@ fn row_to_entry(row: &Row) -> rusqlite::Result<TimeEntry> {
         end_at: row.get("end_at")?,
         billable: row.get::<_, i64>("billable")? != 0,
         invoice_id: row.get("invoice_id")?,
+        billed_cents: row.get("billed_cents")?,
     })
 }
 
@@ -1381,7 +1379,7 @@ mod tests {
 
         // Non-billable entry is still unbilled.
         let unbilled: Vec<_> = store
-            .list_entries(project)
+            .list_all_entries()
             .unwrap()
             .into_iter()
             .filter(|e| !e.is_invoiced())
@@ -1617,7 +1615,7 @@ mod tests {
             .unwrap();
         assert!(store.send_invoice(id, 2).is_err());
         let unbilled: Vec<_> = store
-            .list_entries(project)
+            .list_all_entries()
             .unwrap()
             .into_iter()
             .filter(|e| !e.is_invoiced())

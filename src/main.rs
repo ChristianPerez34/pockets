@@ -61,7 +61,6 @@ struct Shell {
 
     clients: Vec<storage::Client>,
     projects: Vec<domain::Project>,
-    entries: Vec<domain::TimeEntry>,
     all_entries: Vec<domain::TimeEntry>,
     milestones: Vec<domain::Milestone>,
     invoices: Vec<storage::Invoice>,
@@ -200,7 +199,6 @@ impl Shell {
             invoice_prefix,
             clients: Vec::new(),
             projects: Vec::new(),
-            entries: Vec::new(),
             all_entries: Vec::new(),
             milestones: Vec::new(),
             invoices: Vec::new(),
@@ -241,7 +239,6 @@ impl Shell {
         let Some(store) = self.store.as_ref() else {
             self.clients.clear();
             self.projects.clear();
-            self.entries.clear();
             self.all_entries.clear();
             self.milestones.clear();
             self.invoices.clear();
@@ -299,7 +296,6 @@ impl Shell {
             self.selected_invoice_id = self.invoices.first().map(|invoice| invoice.id);
         }
 
-        self.entries.clear();
         self.all_entries.clear();
         self.milestones.clear();
         match store.list_all_entries() {
@@ -307,10 +303,6 @@ impl Shell {
             Err(error) => problems.push(format!("time entries: {error}")),
         }
         if let Some(project_id) = self.selected_project_id {
-            match store.list_entries(project_id) {
-                Ok(items) => self.entries = items,
-                Err(error) => problems.push(format!("time entries: {error}")),
-            }
             match store.list_milestones(project_id) {
                 Ok(items) => self.milestones = items,
                 Err(error) => problems.push(format!("milestones: {error}")),
@@ -1095,16 +1087,8 @@ impl Shell {
         match result {
             Ok(_) => {
                 let was_edit = self.editing_entry.is_some();
-                self.editing_entry = None;
-                self.manual_description.clear();
-                let today = domain::iso_date_from_unix(storage::now_unix());
-                self.manual_date = today.clone();
-                self.manual_start = "09:00".to_string();
-                self.manual_end_date = today;
-                self.manual_end = "10:00".to_string();
-                self.manual_billable = true;
+                self.cancel_entry_edit();
                 self.refresh();
-                self.error = None;
                 self.status = Some(if was_edit {
                     "Time entry updated.".to_string()
                 } else {
@@ -1133,12 +1117,26 @@ impl Shell {
             self.editing_entry = Some(id);
             self.manual_description = entry.description;
             self.manual_date = domain::iso_date_from_unix(entry.start_at);
-            self.manual_start = format_time_utc(entry.start_at);
+            self.manual_start = format_edit_time_utc(entry.start_at);
             self.manual_end_date = domain::iso_date_from_unix(end);
-            self.manual_end = format_time_utc(end);
+            self.manual_end = format_edit_time_utc(end);
             self.manual_billable = entry.billable;
+            self.active_field = None;
             self.error = None;
         }
+    }
+
+    fn cancel_entry_edit(&mut self) {
+        self.editing_entry = None;
+        self.manual_description.clear();
+        let today = domain::iso_date_from_unix(storage::now_unix());
+        self.manual_date = today.clone();
+        self.manual_start = "09:00".to_string();
+        self.manual_end_date = today;
+        self.manual_end = "10:00".to_string();
+        self.manual_billable = true;
+        self.active_field = None;
+        self.error = None;
     }
 
     fn create_invoice(&mut self) {
@@ -1505,13 +1503,7 @@ impl Shell {
         for project in &self.projects {
             let id = project.id;
             let selected = self.selected_project_id == Some(id);
-            let billing = match project.billing {
-                domain::BillingType::Hourly => format!(
-                    "hourly at {} / hour",
-                    format_money(project.hourly_rate_cents, &self.currency)
-                ),
-                domain::BillingType::FixedPrice => "fixed price".to_string(),
-            };
+            let billing = self.project_rate_label(id);
             let label = format!(
                 "{}{} · {} · {}",
                 if selected { "✓  " } else { "" },
@@ -1883,13 +1875,7 @@ impl Shell {
             let mut has_projects = false;
             for project in self.projects.iter().filter(|p| p.client_id == client.id) {
                 has_projects = true;
-                let rate = match project.billing {
-                    domain::BillingType::Hourly => format!(
-                        "hourly at {} / hour",
-                        format_money(project.hourly_rate_cents, &self.currency)
-                    ),
-                    domain::BillingType::FixedPrice => "fixed price".to_string(),
-                };
+                let rate = self.project_rate_label(project.id);
                 let label = format!(
                     "{}{} · {}",
                     if self.selected_project_id == Some(project.id) {
@@ -2019,15 +2005,15 @@ impl Shell {
         } else {
             "Manual entry: non-billable (click to make billable)"
         };
-        let manual_form = div()
+        let mut manual_form = div()
             .flex()
             .flex_col()
             .gap_2()
             .child(self.text_field("Description", Field::ManualDescription, cx))
             .child(self.text_field("Start date (YYYY-MM-DD, UTC)", Field::ManualDate, cx))
-            .child(self.text_field("Start time (HH:MM, UTC)", Field::ManualStart, cx))
+            .child(self.text_field("Start time (HH:MM or HH:MM:SS, UTC)", Field::ManualStart, cx))
             .child(self.text_field("End date (YYYY-MM-DD, UTC)", Field::ManualEndDate, cx))
-            .child(self.text_field("End time (HH:MM, UTC)", Field::ManualEnd, cx))
+            .child(self.text_field("End time (HH:MM or HH:MM:SS, UTC)", Field::ManualEnd, cx))
             .child(
                 div()
                     .p_2()
@@ -2058,6 +2044,21 @@ impl Shell {
                         }),
                     ),
             );
+        if self.editing_entry.is_some() {
+            manual_form = manual_form.child(
+                div()
+                    .p_2()
+                    .bg(rgb(0xe7e5e4))
+                    .child("Cancel time entry edit")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.cancel_entry_edit();
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
 
         // Day-grouped history across all projects (Toggl/Remote pattern).
         // The running timer lives in the panel above, so it is excluded here.
@@ -2086,7 +2087,7 @@ impl Shell {
                         .rounded_md()
                         .bg(rgb(0x254b42))
                         .text_color(rgb(0xffffff))
-                        .child(format!("$ {}", format_money(day_cents, &self.currency))),
+                        .child(format_money(day_cents, &self.currency)),
                 );
             }
             let header = div()
@@ -2102,19 +2103,16 @@ impl Shell {
                     .duration_seconds()
                     .map(format_hms)
                     .unwrap_or_else(|| "running".to_string());
-                let time_range = match entry.end_at {
-                    Some(end) => format!(
-                        "{}–{}",
-                        format_time_utc(entry.start_at),
-                        format_time_utc(end)
-                    ),
-                    None => format_time_utc(entry.start_at),
-                };
+                let time_range = format_entry_time_range(entry.start_at, entry.end_at);
                 // Iteration 4: $ pill shows billable hourly value even when
                 // invoiced (Bonsai Billed $), so billed rows keep their
                 // earned amount next to the invoiced pill.
+                let currency = entry
+                    .invoice_id
+                    .and_then(|id| self.invoices.iter().find(|inv| inv.id == id))
+                    .map_or(self.currency.as_str(), |inv| inv.currency.as_str());
                 let amount_pill: Option<String> = row_amount_cents(entry, &self.projects)
-                    .map(|cents| format_money(cents, &self.currency));
+                    .map(|cents| format_money(cents, currency));
                 let status_label = row_status_label(entry);
                 let (status_bg, status_fg, dot_color) = if entry.is_invoiced() {
                     (
@@ -2159,7 +2157,7 @@ impl Shell {
                             .rounded_md()
                             .bg(rgb(0x254b42))
                             .text_color(rgb(0xffffff))
-                            .child(format!("$ {money}")),
+                            .child(money),
                     );
                 }
                 top = top.child(
@@ -2261,7 +2259,11 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child("Add manual time")
+                    .child(if self.editing_entry.is_some() {
+                        "Edit time entry"
+                    } else {
+                        "Add manual time"
+                    })
                     .child(manual_form),
             )
             .child(
@@ -2604,7 +2606,7 @@ impl Render for Shell {
         // Live tick, throttled to 1s (Toggl / ClickUp pattern).
         // Iteration 1 used on_next_frame every frame (~60fps hot loop).
         // Iteration 2 schedules a single 1s background timer per tick.
-        if should_schedule_tick(self.running_timer.is_some(), self.tick_scheduled) {
+        if self.page == Page::Time && self.running_timer.is_some() && !self.tick_scheduled {
             self.tick_scheduled = true;
             let weak = cx.weak_entity();
             window
@@ -2832,26 +2834,45 @@ fn format_money(cents: i64, currency: &str) -> String {
 
 fn parse_utc_datetime(date: &str, time: &str) -> Result<i64, String> {
     let midnight = domain::iso_date_to_unix_seconds(date).map_err(|error| error.to_string())?;
-    let mut parts = time.split(':');
-    let hour = parts
-        .next()
-        .and_then(|part| part.parse::<i64>().ok())
-        .ok_or_else(|| "Time must use HH:MM in UTC.".to_string())?;
-    let minute = parts
-        .next()
-        .and_then(|part| part.parse::<i64>().ok())
-        .ok_or_else(|| "Time must use HH:MM in UTC.".to_string())?;
-    if parts.next().is_some() || !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
-        return Err("Time must be a valid 24-hour HH:MM value in UTC.".to_string());
+    let bad = "Time must be a valid 24-hour HH:MM or HH:MM:SS value in UTC.";
+    let parts: Vec<i64> = time
+        .trim()
+        .split(':')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .map_err(|_| bad.to_string())?;
+    let (hour, minute, second) = match parts.as_slice() {
+        &[h, m] => (h, m, 0),
+        &[h, m, s] => (h, m, s),
+        _ => return Err(bad.to_string()),
+    };
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
+        return Err(bad.to_string());
     }
     midnight
-        .checked_add(hour * 3_600 + minute * 60)
+        .checked_add(hour * 3_600 + minute * 60 + second)
         .ok_or_else(|| "Date and time are outside the supported range.".to_string())
 }
 
 fn format_time_utc(timestamp: i64) -> String {
     let seconds = timestamp.rem_euclid(86_400);
     format!("{:02}:{:02}", seconds / 3_600, (seconds % 3_600) / 60)
+}
+
+fn format_edit_time_utc(timestamp: i64) -> String {
+    let (hm, s) = (format_time_utc(timestamp), timestamp.rem_euclid(60));
+    if s == 0 { hm } else { format!("{hm}:{s:02}") }
+}
+
+fn format_entry_time_range(start_at: i64, end_at: Option<i64>) -> String {
+    let start = format_edit_time_utc(start_at);
+    let Some(end) = end_at else { return start };
+    let range = format!("{start}–{}", format_edit_time_utc(end));
+    if start_at.div_euclid(86_400) == end.div_euclid(86_400) {
+        range
+    } else {
+        format!("{range} ({})", domain::iso_date_from_unix(end))
+    }
 }
 
 fn format_timestamp_utc(timestamp: i64) -> String {
@@ -2895,13 +2916,6 @@ fn display_description(description: &str) -> &str {
 
 /// Pure Time page helpers so headless tests can pin the 9/10 rubric without a
 /// running window. `time_content` below calls these, so visuals stay identical.
-
-/// Whether the render path should schedule the 1s background tick (Toggl live
-/// pattern). True only when a timer runs and no tick is already scheduled —
-/// this is what keeps the live H:MM:SS at 1s cadence instead of a 60fps hot loop.
-fn should_schedule_tick(running: bool, tick_scheduled: bool) -> bool {
-    running && !tick_scheduled
-}
 
 /// Elapsed seconds for the running timer panel (`now - start`, clamped at 0).
 fn running_elapsed(now: i64, start_at: i64) -> i64 {
@@ -2949,40 +2963,26 @@ fn day_totals(
         .fold(0_i64, i64::saturating_add);
     let cents: i64 = items
         .iter()
-        .filter_map(|e| {
-            if !e.billable {
-                return None;
-            }
-            let secs = e.duration_seconds()?;
-            let proj = projects.iter().find(|p| p.id == e.project_id)?;
-            if proj.billing != domain::BillingType::Hourly {
-                return None;
-            }
-            domain::amount_for_seconds(secs, proj.hourly_rate_cents).ok()
-        })
+        .filter_map(|e| row_amount_cents(e, projects))
         .fold(0_i64, i64::saturating_add);
     (total, cents)
 }
 
 /// Row `$` pill value in cents. `Some` only for billable hourly stopped
-/// entries — including invoiced ones so billed rows keep their earned amount.
+/// entries — including invoiced ones (using their snapshotted invoice line
+/// amount when present) so billed rows keep their earned amount.
 fn row_amount_cents(
     entry: &domain::TimeEntry,
     projects: &[domain::Project],
 ) -> Option<i64> {
-    match (entry.billable, entry.duration_seconds()) {
-        (true, Some(secs)) => projects
-            .iter()
-            .find(|p| p.id == entry.project_id)
-            .and_then(|proj| {
-                if proj.billing != domain::BillingType::Hourly {
-                    None
-                } else {
-                    domain::amount_for_seconds(secs, proj.hourly_rate_cents).ok()
-                }
-            }),
-        _ => None,
-    }
+    let secs = entry.duration_seconds().filter(|_| entry.billable)?;
+    let proj = projects
+        .iter()
+        .find(|p| p.id == entry.project_id && p.billing == domain::BillingType::Hourly)?;
+    entry
+        .billed_cents
+        .filter(|_| entry.is_invoiced())
+        .or_else(|| domain::amount_for_seconds(secs, proj.hourly_rate_cents).ok())
 }
 
 /// Row status pill text: `invoiced #N` / `billable · unbilled` / `non-billable`.
@@ -3200,6 +3200,7 @@ mod time_ui_tests {
             end_at: Some(start + secs),
             billable,
             invoice_id,
+            billed_cents: None,
         }
     }
 
@@ -3212,6 +3213,7 @@ mod time_ui_tests {
             end_at: None,
             billable: true,
             invoice_id: None,
+            billed_cents: None,
         }
     }
 
@@ -3227,12 +3229,6 @@ mod time_ui_tests {
         assert_eq!(running_elapsed(1_000, 1_000), 0);
         assert_eq!(running_elapsed(999, 1_000), 0);
         assert_eq!(format_hms(running_elapsed(1_000, 999)), "0:00:01");
-
-        // Render schedules exactly one 1s background timer per tick, never a 60fps hot loop.
-        assert!(should_schedule_tick(true, false));
-        assert!(!should_schedule_tick(true, true));
-        assert!(!should_schedule_tick(false, false));
-        assert!(!should_schedule_tick(false, true));
     }
 
     #[test]
@@ -3309,6 +3305,31 @@ mod time_ui_tests {
         assert_eq!(row_status_label(&billable), "billable · unbilled");
         assert_eq!(row_status_label(&invoiced), "invoiced #7");
         assert_eq!(row_status_label(&non_billable), "non-billable");
+
+        // Snapshotted billed_cents wins over a later project rate change.
+        let mut snapshotted = invoiced.clone();
+        snapshotted.billed_cents = Some(7_500);
+        assert_eq!(row_amount_cents(&snapshotted, &projects), Some(7_500));
+        let (snap_total, snap_cents) = day_totals(&[&billable, &snapshotted], &projects);
+        assert_eq!(snap_total, 2 * 3_600);
+        assert_eq!(snap_cents, 17_500);
+    }
+
+    #[test]
+    fn overnight_and_sub_minute_time_range_formats_clearly() {
+        let midnight = domain::iso_date_to_unix_seconds("2024-03-05").unwrap();
+        assert_eq!(
+            format_entry_time_range(midnight + 9 * 3_600, Some(midnight + 10 * 3_600)),
+            "09:00–10:00"
+        );
+        assert_eq!(
+            format_entry_time_range(midnight + 9 * 3_600 + 10, Some(midnight + 9 * 3_600 + 45)),
+            "09:00:10–09:00:45"
+        );
+        assert_eq!(
+            format_entry_time_range(midnight - 3_600, Some(midnight + 3_600)),
+            "23:00–01:00 (2024-03-05)"
+        );
     }
 }
 
@@ -3506,7 +3527,7 @@ mod shell_tests {
             "time step failed: {}",
             error_text(&app)
         );
-        assert_eq!(app.entries.len(), 1);
+        assert_eq!(app.all_entries.len(), 1);
 
         app.create_invoice();
         assert!(
@@ -3606,9 +3627,7 @@ mod shell_tests {
         app.save_manual_entry();
         assert!(app.error.is_none(), "{}", error_text(&app));
 
-        // The per-project list still scopes to the selection, but the Time
-        // page history and summary see both projects.
-        assert_eq!(app.entries.len(), 1);
+        // The Time page history and summary see both projects.
         assert_eq!(app.all_entries.len(), 2);
 
         let now = domain::iso_date_to_unix_seconds("2024-03-06").unwrap();
@@ -3628,6 +3647,83 @@ mod shell_tests {
         app.begin_edit_entry(other);
         assert_eq!(app.editing_entry, Some(other));
         assert_eq!(app.selected_project_id, Some(first_project));
+    }
+
+    #[test]
+    fn editing_sub_minute_timer_entry_preserves_seconds_and_can_be_cancelled() {
+        let mut app = shell();
+        app.business_name = "Acme Studio".to_string();
+        app.save_settings();
+        app.client_name = "Northwind".to_string();
+        app.save_client();
+        app.project_name = "Website".to_string();
+        app.project_rate = "120.00".to_string();
+        app.create_project();
+        let project_id = app.selected_project_id.expect("project");
+
+        let start = domain::iso_date_to_unix_seconds("2024-03-04").unwrap() + 9 * 3_600 + 10;
+        let id = app
+            .store
+            .as_ref()
+            .unwrap()
+            .add_manual_entry(project_id, "Quick fix", start, start + 35, true)
+            .unwrap();
+        app.refresh();
+
+        app.begin_edit_entry(id);
+        assert_eq!(app.manual_start, "09:00:10");
+        assert_eq!(app.manual_end, "09:00:45");
+
+        // Saving only a description change keeps the exact 35s duration.
+        app.manual_description = "Quick fix (updated)".to_string();
+        app.save_manual_entry();
+        assert!(app.error.is_none(), "{}", error_text(&app));
+        assert_eq!(app.editing_entry, None);
+        assert_eq!(app.all_entries[0].duration_seconds(), Some(35));
+        assert_eq!(app.all_entries[0].description, "Quick fix (updated)");
+
+        // Cancel edit resets editing_entry and restores defaults.
+        app.begin_edit_entry(id);
+        assert_eq!(app.editing_entry, Some(id));
+        app.cancel_entry_edit();
+        assert_eq!(app.editing_entry, None);
+        assert_eq!(app.manual_description, "");
+    }
+
+    #[test]
+    fn updating_project_rate_keeps_invoiced_billed_amounts_fixed() {
+        let mut app = shell();
+        app.business_name = "Acme Studio".to_string();
+        app.save_settings();
+        app.client_name = "Northwind".to_string();
+        app.save_client();
+        app.project_name = "Website".to_string();
+        app.project_rate = "100.00".to_string();
+        app.create_project();
+        let project_id = app.selected_project_id.expect("project");
+
+        app.manual_description = "Initial work".to_string();
+        app.manual_date = "2024-03-04".to_string();
+        app.manual_start = "09:00".to_string();
+        app.manual_end_date = "2024-03-04".to_string();
+        app.manual_end = "10:00".to_string();
+        app.manual_billable = true;
+        app.save_manual_entry();
+        app.create_invoice();
+        assert!(app.error.is_none(), "{}", error_text(&app));
+
+        // Change hourly rate from 100.00 to 250.00 after invoicing.
+        app.begin_edit_project(project_id);
+        app.project_rate = "250.00".to_string();
+        app.save_project();
+        assert!(app.error.is_none(), "{}", error_text(&app));
+
+        let now = domain::iso_date_to_unix_seconds("2024-03-04").unwrap() + 12 * 3_600;
+        let summary = domain::TimeSummary::summarize(&app.all_entries, &app.projects, now).unwrap();
+        assert_eq!(summary.billed_cents, 10_000);
+        assert_eq!(row_amount_cents(&app.all_entries[0], &app.projects), Some(10_000));
+        let refs: Vec<&domain::TimeEntry> = app.all_entries.iter().collect();
+        assert_eq!(day_totals(&refs, &app.projects), (3_600, 10_000));
     }
 }
 

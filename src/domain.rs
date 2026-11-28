@@ -104,6 +104,9 @@ pub struct TimeEntry {
     pub billable: bool,
     /// Set once the entry is included in an invoice. Used as the "invoiced" marker.
     pub invoice_id: Option<Id>,
+    /// Snapshotted `invoice_lines.amount_cents` when invoiced, so later project
+    /// rate changes do not alter recorded billed totals.
+    pub billed_cents: Option<i64>,
 }
 
 impl TimeEntry {
@@ -393,24 +396,36 @@ impl TimeSummary {
         projects: &[Project],
         now: i64,
     ) -> Result<Self, DomainError> {
-        let today = iso_date_from_unix(now);
-        let week_start_day = add_days(&today, -6)?;
-        let week_start = iso_date_to_unix_seconds(&week_start_day)?;
+        let today_start = now
+            .checked_sub(now.rem_euclid(86_400))
+            .ok_or(DomainError::Overflow)?;
+        let today_end = today_start
+            .checked_add(86_400)
+            .ok_or(DomainError::Overflow)?;
+        let week_start = today_start
+            .checked_sub(6 * 86_400)
+            .ok_or(DomainError::Overflow)?;
         let mut summary = Self::default();
         for entry in entries {
-            let seconds = match entry.duration_seconds() {
-                Some(seconds) => seconds,
+            let end_at = match entry.end_at {
+                Some(end) => end,
                 // A running timer counts toward today/week while its length is
                 // still unknown for billing.
-                None if entry.is_running() => now.saturating_sub(entry.start_at).max(0),
-                None => continue,
+                None => now.max(entry.start_at),
             };
-            if entry.start_at >= week_start {
-                summary.week_seconds = summary.week_seconds.saturating_add(seconds);
-                if iso_date_from_unix(entry.start_at) == today {
-                    summary.today_seconds = summary.today_seconds.saturating_add(seconds);
-                }
+            if end_at < entry.start_at {
+                continue;
             }
+            summary.week_seconds = summary
+                .week_seconds
+                .saturating_add(end_at.saturating_sub(entry.start_at.max(week_start)).max(0));
+            summary.today_seconds = summary.today_seconds.saturating_add(
+                end_at
+                    .min(today_end)
+                    .saturating_sub(entry.start_at.max(today_start))
+                    .max(0),
+            );
+
             // Billing split (Bonsai pattern: Unbilled vs Billed lifetime).
             // Today/Week above include everything; here only stopped, billable,
             // hourly entries count toward an amount.
@@ -426,14 +441,18 @@ impl TimeSummary {
             let Some(stopped) = entry.duration_seconds() else {
                 continue;
             };
-            let amount = amount_for_seconds(stopped, project.hourly_rate_cents)?;
             if entry.is_invoiced() {
+                let amount = match entry.billed_cents {
+                    Some(cents) => cents,
+                    None => amount_for_seconds(stopped, project.hourly_rate_cents)?,
+                };
                 summary.billed_seconds = summary.billed_seconds.saturating_add(stopped);
                 summary.billed_cents = summary
                     .billed_cents
                     .checked_add(amount)
                     .ok_or(DomainError::Overflow)?;
             } else {
+                let amount = amount_for_seconds(stopped, project.hourly_rate_cents)?;
                 summary.unbilled_seconds = summary.unbilled_seconds.saturating_add(stopped);
                 summary.unbilled_cents = summary
                     .unbilled_cents
@@ -469,6 +488,7 @@ mod tests {
             end_at: end,
             billable: true,
             invoice_id: None,
+            billed_cents: None,
         }
     }
 
@@ -774,5 +794,33 @@ mod tests {
         assert_eq!(summary.unbilled_cents, 0);
         assert_eq!(summary.billed_seconds, 0);
         assert_eq!(summary.billed_cents, 0);
+    }
+
+    #[test]
+    fn time_summary_splits_midnight_crossing_and_uses_snapshotted_billed_cents() {
+        let midnight = iso_date_to_unix_seconds("2024-03-04").unwrap();
+        let now = midnight + 1_800; // 00:30 today
+        // Project rate updated to 200.00/hr after invoice was created at 100.00/hr.
+        let projects = vec![project(BillingType::Hourly, 20_000)];
+        let mut invoiced = entry(1, midnight - 7_200, Some(midnight - 3_600));
+        invoiced.invoice_id = Some(5);
+        invoiced.billed_cents = Some(10_000);
+        // Running timer started 30m before midnight, now 30m after midnight.
+        let running_overnight = entry(2, midnight - 1_800, None);
+
+        // Stopped entry crossing week_start boundary: 30m before week_start, 30m inside.
+        let week_start = iso_date_to_unix_seconds(&add_days("2024-03-04", -6).unwrap()).unwrap();
+        let week_crossing = entry(3, week_start - 1_800, Some(week_start + 1_800));
+
+        let summary = TimeSummary::summarize(
+            &[invoiced, running_overnight, week_crossing],
+            &projects,
+            now,
+        )
+        .unwrap();
+        assert_eq!(summary.today_seconds, 1_800);
+        assert_eq!(summary.week_seconds, 3_600 + 3_600 + 1_800);
+        assert_eq!(summary.billed_seconds, 3_600);
+        assert_eq!(summary.billed_cents, 10_000);
     }
 }
