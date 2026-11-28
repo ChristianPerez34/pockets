@@ -226,6 +226,9 @@ impl Store {
         Self::init(conn)
     }
 
+    /// Test-only helper (used by shell/ui tests); allowed dead in non-test
+    /// builds to keep `cargo check --bin pockets` clean.
+    #[allow(dead_code)]
     pub fn open_in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }
@@ -379,6 +382,8 @@ impl Store {
     }
 
     /// Total tracked seconds for stopped entries on a project.
+    /// Test-only in the binary; allowed dead in non-test builds.
+    #[allow(dead_code)]
     pub fn project_total_seconds(&self, project_id: Id) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT COALESCE(SUM(end_at - start_at), 0) FROM time_entries
@@ -607,6 +612,8 @@ impl Store {
     }
 
     /// Sum of all milestone prices on a project. This is the fixed-price project total.
+    /// Test-only in the binary; allowed dead in non-test builds.
+    #[allow(dead_code)]
     pub fn project_milestone_total(&self, project_id: Id) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT COALESCE(SUM(amount_cents), 0) FROM milestones WHERE project_id = ?1",
@@ -989,6 +996,8 @@ impl Store {
     /// Creates a new unnumbered draft for the same client, copying the client's
     /// payment terms and the header snapshot. No lines are copied, and the
     /// number stays NULL because `number` is unique when set.
+    /// Test-only in the binary; allowed dead in non-test builds.
+    #[allow(dead_code)]
     pub fn duplicate_invoice_draft(&mut self, source_id: Id, issue_date: &str) -> Result<Id> {
         let source = self.get_invoice(source_id)?;
         let tx = self

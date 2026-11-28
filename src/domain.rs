@@ -354,6 +354,9 @@ fn days_from_civil(date: &str) -> Result<i64, DomainError> {
 
 /// Overdue means sent and past due. Due today is not overdue.
 /// Both dates are `YYYY-MM-DD`, so string comparison orders them correctly.
+/// Test-only in the binary (covered by `overdue_only_when_sent_and_past_due`);
+/// allowed dead in non-test builds to keep `cargo check` clean.
+#[allow(dead_code)]
 pub fn is_overdue(status: InvoiceStatus, due_date: &str, today: &str) -> bool {
     status == InvoiceStatus::Sent && due_date < today
 }
@@ -380,6 +383,8 @@ pub struct TimeSummary {
     pub week_seconds: i64,
     pub unbilled_seconds: i64,
     pub unbilled_cents: i64,
+    pub billed_seconds: i64,
+    pub billed_cents: i64,
 }
 
 impl TimeSummary {
@@ -406,7 +411,10 @@ impl TimeSummary {
                     summary.today_seconds = summary.today_seconds.saturating_add(seconds);
                 }
             }
-            if !entry.billable || entry.is_invoiced() || entry.is_running() {
+            // Billing split (Bonsai pattern: Unbilled vs Billed lifetime).
+            // Today/Week above include everything; here only stopped, billable,
+            // hourly entries count toward an amount.
+            if !entry.billable || entry.is_running() {
                 continue;
             }
             let Some(project) = projects.iter().find(|p| p.id == entry.project_id) else {
@@ -418,12 +426,20 @@ impl TimeSummary {
             let Some(stopped) = entry.duration_seconds() else {
                 continue;
             };
-            summary.unbilled_seconds = summary.unbilled_seconds.saturating_add(stopped);
             let amount = amount_for_seconds(stopped, project.hourly_rate_cents)?;
-            summary.unbilled_cents = summary
-                .unbilled_cents
-                .checked_add(amount)
-                .ok_or(DomainError::Overflow)?;
+            if entry.is_invoiced() {
+                summary.billed_seconds = summary.billed_seconds.saturating_add(stopped);
+                summary.billed_cents = summary
+                    .billed_cents
+                    .checked_add(amount)
+                    .ok_or(DomainError::Overflow)?;
+            } else {
+                summary.unbilled_seconds = summary.unbilled_seconds.saturating_add(stopped);
+                summary.unbilled_cents = summary
+                    .unbilled_cents
+                    .checked_add(amount)
+                    .ok_or(DomainError::Overflow)?;
+            }
         }
         Ok(summary)
     }
@@ -733,6 +749,9 @@ mod tests {
         // Unbilled: only the stopped, billable, uninvoiced hourly entries.
         assert_eq!(summary.unbilled_seconds, 3_600 + 1_800);
         assert_eq!(summary.unbilled_cents, 10_000 + 5_000);
+        // Billed: stopped, billable, invoiced hourly entries (Bonsai split).
+        assert_eq!(summary.billed_seconds, 3_600);
+        assert_eq!(summary.billed_cents, 10_000);
     }
 
     #[test]
@@ -753,5 +772,7 @@ mod tests {
         assert_eq!(summary.week_seconds, 7_200);
         assert_eq!(summary.unbilled_seconds, 0);
         assert_eq!(summary.unbilled_cents, 0);
+        assert_eq!(summary.billed_seconds, 0);
+        assert_eq!(summary.billed_cents, 0);
     }
 }
