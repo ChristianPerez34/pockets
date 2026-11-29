@@ -9,6 +9,8 @@ pub const SIDEBAR_SELECTED: u32 = 0x254b42;
 pub const SIDEBAR_TEXT_IDLE: u32 = 0xb8c9c4;
 pub const SIDEBAR_TEXT: u32 = 0xffffff;
 pub const SIDEBAR_SECTION: u32 = 0x8fa9a1;
+pub const SIDEBAR_ACCENT: u32 = 0x7fb8a6;
+pub const SIDEBAR_DIVIDER: u32 = 0x1e3a35;
 
 pub const CARD_BG: u32 = 0xffffff;
 pub const CARD_BORDER: u32 = 0xe5ece9;
@@ -140,6 +142,10 @@ pub fn sidebar() -> Div {
         .gap_5()
 }
 
+pub fn divider_dark() -> Div {
+    div().w_full().h(px(1.)).bg(rgb(SIDEBAR_DIVIDER))
+}
+
 pub fn brand_title(text: &str) -> Div {
     div()
         .text_size(px(22.))
@@ -183,6 +189,27 @@ pub fn nav_row(selected: bool) -> Div {
     } else {
         base
     }
+}
+
+pub fn nav_accent(selected: bool) -> Div {
+    div().w(px(3.)).h(px(20.)).rounded_lg().bg(if selected {
+        rgb(SIDEBAR_ACCENT)
+    } else {
+        // Transparent placeholder keeps label x stable between selected states.
+        rgb(0x00000000)
+    })
+}
+
+pub fn nav_icon(glyph: &str) -> Div {
+    // Centralized unicode slot: fixed 22px box preserves row height so
+    // swapping to svg().path() later is a one-place change.
+    div()
+        .w(px(22.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(16.))
+        .child(glyph.to_string())
 }
 
 pub fn btn_primary() -> Div {

@@ -520,12 +520,8 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(
-                        div()
-                            .w(px(22.))
-                            .text_size(px(16.))
-                            .child(icon),
-                    )
+                    .child(ui::nav_accent(selected))
+                    .child(ui::nav_icon(icon))
                     .child(label),
             )
             .on_mouse_down(
@@ -2480,6 +2476,7 @@ impl Render for Shell {
             )
             .child(ui::section_label("Workspace"))
             .child(navigation)
+            .child(ui::divider_dark())
             .child(div().flex_grow())
             .child(settings_nav)
             .child(
