@@ -1,7 +1,7 @@
 mod domain;
 mod storage;
 
-use std::{env, fs, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, env, fs, path::PathBuf, time::Duration};
 
 use gpui::{
     App, Application, AsyncWindowContext, Context, FocusHandle, InteractiveElement, KeyDownEvent,
@@ -1834,6 +1834,13 @@ impl Shell {
         let now = storage::now_unix();
         let summary = domain::TimeSummary::summarize(&self.all_entries, &self.projects, now)
             .unwrap_or_default();
+        let billed_amounts = billed_totals(
+            &self.all_entries,
+            &self.projects,
+            &self.invoices,
+            &self.currency,
+        );
+        let billed_money = format_money_totals(&billed_amounts, &self.currency);
         // Header totals (Toggl Reports Total/Billable/Amount + Bonsai Unbilled/Billed).
         // Iteration 3: structured 4-stat row instead of two plain strings.
         let stat_cell = |label: &'static str, value: String| {
@@ -1862,7 +1869,7 @@ impl Shell {
                 format!(
                     "{} ({})",
                     format_hms(summary.billed_seconds),
-                    format_money(summary.billed_cents, &self.currency)
+                    billed_money
                 ),
             )),
         );
@@ -2067,11 +2074,12 @@ impl Shell {
         let groups = group_time_entries_by_day(&self.all_entries);
         let mut history = div().flex().flex_col().gap_3();
         for (day, items) in &groups {
-            let (day_total, day_cents) = day_totals(items, &self.projects);
+            let (day_total, day_amounts) =
+                day_totals(items, &self.projects, &self.invoices, &self.currency);
             // Day totals H:MM:SS (Toggl Today 3:54:48 pattern).
             // Iteration 4: label left, time + $ pills right (Bonsai day value).
             // Day $ includes invoiced billable hourly value so billed days
-            // still show what was earned, not $0.
+            // still show what was earned, not $0, grouped by invoice currency.
             let day_label = day_label_for(day, &today, &yesterday);
             let mut totals = div().flex().items_center().gap_2().child(
                 div()
@@ -2080,15 +2088,17 @@ impl Shell {
                     .bg(rgb(0xe7eeeb))
                     .child(format_hms(day_total)),
             );
-            if day_cents > 0 {
-                totals = totals.child(
-                    div()
-                        .p_2()
-                        .rounded_md()
-                        .bg(rgb(0x254b42))
-                        .text_color(rgb(0xffffff))
-                        .child(format_money(day_cents, &self.currency)),
-                );
+            for (currency, cents) in day_amounts {
+                if cents > 0 {
+                    totals = totals.child(
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(rgb(0x254b42))
+                            .text_color(rgb(0xffffff))
+                            .child(format_money(cents, &currency)),
+                    );
+                }
             }
             let header = div()
                 .flex()
@@ -2107,10 +2117,7 @@ impl Shell {
                 // Iteration 4: $ pill shows billable hourly value even when
                 // invoiced (Bonsai Billed $), so billed rows keep their
                 // earned amount next to the invoiced pill.
-                let currency = entry
-                    .invoice_id
-                    .and_then(|id| self.invoices.iter().find(|inv| inv.id == id))
-                    .map_or(self.currency.as_str(), |inv| inv.currency.as_str());
+                let currency = entry_currency(entry, &self.invoices, &self.currency);
                 let amount_pill: Option<String> = row_amount_cents(entry, &self.projects)
                     .map(|cents| format_money(cents, currency));
                 let status_label = row_status_label(entry);
@@ -2210,13 +2217,13 @@ impl Shell {
                             format_hms(summary.unbilled_seconds),
                             format_money(summary.unbilled_cents, &self.currency),
                             format_hms(summary.billed_seconds),
-                            format_money(summary.billed_cents, &self.currency)
+                            billed_money
                         )
                     } else if summary.billed_seconds > 0 {
                         format!(
                             "Billed so far: {} ({}). Time is stored in UTC.",
                             format_hms(summary.billed_seconds),
-                            format_money(summary.billed_cents, &self.currency)
+                            billed_money
                         )
                     } else if stopped_count > 0 {
                         "All tracked time is non-billable or fixed-price, so there is no hourly amount to invoice. Time is stored in UTC.".to_string()
@@ -2951,21 +2958,88 @@ fn group_time_entries_by_day<'a>(
     groups
 }
 
-/// Day totals for a group: saturating H:MM:SS seconds + billable hourly cents.
-/// Day `$` includes invoiced value so billed days still show what was earned.
+/// Currency label for a time entry: invoiced entries keep their saved invoice
+/// currency; unbilled entries (or fallback) use the current currency.
+fn entry_currency<'a>(
+    entry: &domain::TimeEntry,
+    invoices: &'a [storage::Invoice],
+    current_currency: &'a str,
+) -> &'a str {
+    entry
+        .invoice_id
+        .and_then(|id| invoices.iter().find(|inv| inv.id == id))
+        .map_or(current_currency, |inv| inv.currency.as_str())
+}
+
+/// Sums `row_amount_cents` grouped by currency so amounts from different
+/// currencies are never combined without conversion.
+fn sum_amounts_by_currency<'a>(
+    entries: impl IntoIterator<Item = &'a domain::TimeEntry>,
+    projects: &[domain::Project],
+    invoices: &[storage::Invoice],
+    current_currency: &str,
+) -> Vec<(String, i64)> {
+    let mut by_currency = BTreeMap::<String, i64>::new();
+    for entry in entries {
+        let Some(cents) = row_amount_cents(entry, projects) else {
+            continue;
+        };
+        let currency = entry_currency(entry, invoices, current_currency);
+        let total = by_currency.entry(currency.to_string()).or_insert(0);
+        *total = total.saturating_add(cents);
+    }
+    by_currency.into_iter().collect()
+}
+
+/// Lifetime billed hourly totals grouped by each entry's saved invoice currency.
+fn billed_totals(
+    entries: &[domain::TimeEntry],
+    projects: &[domain::Project],
+    invoices: &[storage::Invoice],
+    current_currency: &str,
+) -> Vec<(String, i64)> {
+    sum_amounts_by_currency(
+        entries.iter().filter(|e| e.is_invoiced()),
+        projects,
+        invoices,
+        current_currency,
+    )
+}
+
+/// Formats grouped currency totals, falling back to `0.00` in `fallback_currency`
+/// when no amounts exist.
+fn format_money_totals(totals: &[(String, i64)], fallback_currency: &str) -> String {
+    if totals.is_empty() {
+        format_money(0, fallback_currency)
+    } else {
+        totals
+            .iter()
+            .map(|(currency, cents)| format_money(*cents, currency))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Day totals for a group: saturating H:MM:SS seconds + billable hourly cents
+/// grouped by currency. Day `$` includes invoiced value so billed days still
+/// show what was earned in each invoice's currency.
 fn day_totals(
     items: &[&domain::TimeEntry],
     projects: &[domain::Project],
-) -> (i64, i64) {
+    invoices: &[storage::Invoice],
+    current_currency: &str,
+) -> (i64, Vec<(String, i64)>) {
     let total: i64 = items
         .iter()
         .filter_map(|e| e.duration_seconds())
         .fold(0_i64, i64::saturating_add);
-    let cents: i64 = items
-        .iter()
-        .filter_map(|e| row_amount_cents(e, projects))
-        .fold(0_i64, i64::saturating_add);
-    (total, cents)
+    let amounts = sum_amounts_by_currency(
+        items.iter().copied(),
+        projects,
+        invoices,
+        current_currency,
+    );
+    (total, amounts)
 }
 
 /// Row `$` pill value in cents. `Some` only for billable hourly stopped
@@ -3266,14 +3340,14 @@ mod time_ui_tests {
         assert_eq!(groups[1].0, "2024-03-04");
 
         // Day totals H:MM:SS + $ (Toggl Today 3:54:48 + Bonsai day value).
-        let (today_total, today_cents) = day_totals(&groups[0].1, &projects);
+        let (today_total, today_amounts) = day_totals(&groups[0].1, &projects, &[], "USD");
         assert_eq!(today_total, 3_600);
-        assert_eq!(today_cents, 10_000);
+        assert_eq!(today_amounts, vec![("USD".to_string(), 10_000)]);
         assert_eq!(format_hms(today_total), "1:00:00");
 
-        let (old_total, old_cents) = day_totals(&groups[1].1, &projects);
+        let (old_total, old_amounts) = day_totals(&groups[1].1, &projects, &[], "USD");
         assert_eq!(old_total, 1_800);
-        assert_eq!(old_cents, 5_000);
+        assert_eq!(old_amounts, vec![("USD".to_string(), 5_000)]);
     }
 
     #[test]
@@ -3297,9 +3371,9 @@ mod time_ui_tests {
 
         // Day $ includes invoiced so billed days still show what was earned.
         let refs = vec![&billable, &invoiced, &non_billable, &fixed];
-        let (total, cents) = day_totals(&refs, &projects);
+        let (total, amounts) = day_totals(&refs, &projects, &[], "USD");
         assert_eq!(total, 4 * 3_600);
-        assert_eq!(cents, 20_000);
+        assert_eq!(amounts, vec![("USD".to_string(), 20_000)]);
 
         // Row status pill text.
         assert_eq!(row_status_label(&billable), "billable · unbilled");
@@ -3310,9 +3384,80 @@ mod time_ui_tests {
         let mut snapshotted = invoiced.clone();
         snapshotted.billed_cents = Some(7_500);
         assert_eq!(row_amount_cents(&snapshotted, &projects), Some(7_500));
-        let (snap_total, snap_cents) = day_totals(&[&billable, &snapshotted], &projects);
+        let (snap_total, snap_amounts) = day_totals(&[&billable, &snapshotted], &projects, &[], "USD");
         assert_eq!(snap_total, 2 * 3_600);
-        assert_eq!(snap_cents, 17_500);
+        assert_eq!(snap_amounts, vec![("USD".to_string(), 17_500)]);
+    }
+
+    #[test]
+    fn day_and_billed_totals_group_saved_amounts_by_invoice_currency() {
+        let midnight = domain::iso_date_to_unix_seconds("2024-03-05").unwrap();
+        let projects = vec![hourly_project(1, 10_000), fixed_project(2)];
+        let invoice_eur_1 = storage::Invoice {
+            id: 1,
+            client_id: 1,
+            project_id: 1,
+            number: Some("INV-0001".to_string()),
+            status: domain::InvoiceStatus::Sent,
+            issue_date: "2024-03-05".to_string(),
+            due_date: "2024-04-04".to_string(),
+            total_cents: 10_000,
+            currency: "EUR".to_string(),
+        };
+        let invoice_eur_2 = storage::Invoice {
+            id: 2,
+            currency: "EUR".to_string(),
+            total_cents: 5_000,
+            ..invoice_eur_1.clone()
+        };
+        let invoice_gbp = storage::Invoice {
+            id: 3,
+            currency: "GBP".to_string(),
+            total_cents: 7_500,
+            ..invoice_eur_1.clone()
+        };
+        let invoices = vec![invoice_eur_1, invoice_eur_2, invoice_gbp];
+
+        let mut eur_1 = stopped_entry(1, 1, midnight, 3_600, true, Some(1));
+        eur_1.billed_cents = Some(10_000);
+        let mut eur_2 = stopped_entry(2, 1, midnight + 3_600, 1_800, true, Some(2));
+        eur_2.billed_cents = Some(5_000);
+        let mut gbp = stopped_entry(3, 1, midnight + 5_400, 1_800, true, Some(3));
+        gbp.billed_cents = Some(7_500);
+        let unbilled_usd = stopped_entry(4, 1, midnight + 7_200, 3_600, true, None);
+        let non_billable = stopped_entry(5, 1, midnight + 10_800, 3_600, false, None);
+        let fixed_invoiced = stopped_entry(6, 2, midnight + 14_400, 3_600, true, Some(1));
+
+        let day_items = vec![
+            &eur_1,
+            &eur_2,
+            &gbp,
+            &unbilled_usd,
+            &non_billable,
+            &fixed_invoiced,
+        ];
+        let (seconds, day_amounts) = day_totals(&day_items, &projects, &invoices, "USD");
+        assert_eq!(seconds, 3_600 + 1_800 + 1_800 + 3_600 + 3_600 + 3_600);
+        assert_eq!(
+            day_amounts,
+            vec![
+                ("EUR".to_string(), 15_000),
+                ("GBP".to_string(), 7_500),
+                ("USD".to_string(), 10_000),
+            ]
+        );
+
+        let all_entries = vec![eur_1, eur_2, gbp, unbilled_usd, non_billable, fixed_invoiced];
+        let billed = billed_totals(&all_entries, &projects, &invoices, "USD");
+        assert_eq!(
+            billed,
+            vec![("EUR".to_string(), 15_000), ("GBP".to_string(), 7_500)]
+        );
+        assert_eq!(
+            format_money_totals(&billed, "USD"),
+            "EUR 150.00, GBP 75.00"
+        );
+        assert_eq!(format_money_totals(&[], "USD"), "USD 0.00");
     }
 
     #[test]
@@ -3723,7 +3868,80 @@ mod shell_tests {
         assert_eq!(summary.billed_cents, 10_000);
         assert_eq!(row_amount_cents(&app.all_entries[0], &app.projects), Some(10_000));
         let refs: Vec<&domain::TimeEntry> = app.all_entries.iter().collect();
-        assert_eq!(day_totals(&refs, &app.projects), (3_600, 10_000));
+        assert_eq!(
+            day_totals(&refs, &app.projects, &app.invoices, &app.currency),
+            (3_600, vec![("USD".to_string(), 10_000)])
+        );
+    }
+
+    #[test]
+    fn changing_settings_currency_keeps_invoiced_day_and_billed_totals_in_invoice_currency() {
+        let mut app = shell();
+        app.business_name = "Acme Studio".to_string();
+        app.currency = "EUR".to_string();
+        app.save_settings();
+        assert!(app.error.is_none(), "{}", error_text(&app));
+
+        app.client_name = "Northwind".to_string();
+        app.save_client();
+        app.project_name = "Website".to_string();
+        app.project_rate = "100.00".to_string();
+        app.create_project();
+
+        app.manual_description = "EUR invoiced work".to_string();
+        app.manual_date = "2024-03-04".to_string();
+        app.manual_start = "09:00".to_string();
+        app.manual_end_date = "2024-03-04".to_string();
+        app.manual_end = "10:00".to_string();
+        app.manual_billable = true;
+        app.save_manual_entry();
+        app.create_invoice();
+        assert!(app.error.is_none(), "{}", error_text(&app));
+        assert_eq!(app.invoices[0].currency, "EUR");
+
+        // Switch settings currency to USD and add unbilled work on the same day.
+        app.currency = "USD".to_string();
+        app.save_settings();
+        assert!(app.error.is_none(), "{}", error_text(&app));
+
+        app.manual_description = "USD unbilled work".to_string();
+        app.manual_date = "2024-03-04".to_string();
+        app.manual_start = "10:00".to_string();
+        app.manual_end_date = "2024-03-04".to_string();
+        app.manual_end = "11:00".to_string();
+        app.manual_billable = true;
+        app.save_manual_entry();
+        assert!(app.error.is_none(), "{}", error_text(&app));
+
+        let refs: Vec<&domain::TimeEntry> = app.all_entries.iter().collect();
+        assert_eq!(
+            day_totals(&refs, &app.projects, &app.invoices, &app.currency),
+            (
+                7_200,
+                vec![("EUR".to_string(), 10_000), ("USD".to_string(), 10_000)]
+            )
+        );
+        let billed = billed_totals(&app.all_entries, &app.projects, &app.invoices, &app.currency);
+        assert_eq!(billed, vec![("EUR".to_string(), 10_000)]);
+        assert_eq!(format_money_totals(&billed, &app.currency), "EUR 100.00");
+
+        let now = domain::iso_date_to_unix_seconds("2024-03-04").unwrap() + 12 * 3_600;
+        let summary = domain::TimeSummary::summarize(&app.all_entries, &app.projects, now).unwrap();
+        assert_eq!(summary.unbilled_cents, 10_000);
+        assert_eq!(format_money(summary.unbilled_cents, &app.currency), "USD 100.00");
+
+        // Invoicing the USD work preserves both EUR and USD separately in BILLED summary.
+        app.create_invoice();
+        assert!(app.error.is_none(), "{}", error_text(&app));
+        let billed = billed_totals(&app.all_entries, &app.projects, &app.invoices, &app.currency);
+        assert_eq!(
+            billed,
+            vec![("EUR".to_string(), 10_000), ("USD".to_string(), 10_000)]
+        );
+        assert_eq!(
+            format_money_totals(&billed, &app.currency),
+            "EUR 100.00, USD 100.00"
+        );
     }
 }
 
