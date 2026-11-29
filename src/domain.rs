@@ -104,6 +104,9 @@ pub struct TimeEntry {
     pub billable: bool,
     /// Set once the entry is included in an invoice. Used as the "invoiced" marker.
     pub invoice_id: Option<Id>,
+    /// Snapshotted `invoice_lines.amount_cents` when invoiced, so later project
+    /// rate changes do not alter recorded billed totals.
+    pub billed_cents: Option<i64>,
 }
 
 impl TimeEntry {
@@ -354,6 +357,9 @@ fn days_from_civil(date: &str) -> Result<i64, DomainError> {
 
 /// Overdue means sent and past due. Due today is not overdue.
 /// Both dates are `YYYY-MM-DD`, so string comparison orders them correctly.
+/// Test-only in the binary (covered by `overdue_only_when_sent_and_past_due`);
+/// allowed dead in non-test builds to keep `cargo check` clean.
+#[allow(dead_code)]
 pub fn is_overdue(status: InvoiceStatus, due_date: &str, today: &str) -> bool {
     status == InvoiceStatus::Sent && due_date < today
 }
@@ -366,6 +372,95 @@ fn require_billing(project: &Project, expected: BillingType) -> Result<(), Domai
             expected,
             actual: project.billing,
         })
+    }
+}
+
+/// Cross-project totals behind the Time page header: what was tracked today,
+/// what was tracked in the last 7 days, and lifetime unbilled work.
+///
+/// `now` is Unix seconds (UTC). Days are UTC calendar days, so the summary
+/// matches the UTC timestamps shown in the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TimeSummary {
+    pub today_seconds: i64,
+    pub week_seconds: i64,
+    pub unbilled_seconds: i64,
+    pub unbilled_cents: i64,
+    pub billed_seconds: i64,
+    pub billed_cents: i64,
+}
+
+impl TimeSummary {
+    pub fn summarize(
+        entries: &[TimeEntry],
+        projects: &[Project],
+        now: i64,
+    ) -> Result<Self, DomainError> {
+        let today_start = now
+            .checked_sub(now.rem_euclid(86_400))
+            .ok_or(DomainError::Overflow)?;
+        let today_end = today_start
+            .checked_add(86_400)
+            .ok_or(DomainError::Overflow)?;
+        let week_start = today_start
+            .checked_sub(6 * 86_400)
+            .ok_or(DomainError::Overflow)?;
+        let mut summary = Self::default();
+        for entry in entries {
+            let end_at = match entry.end_at {
+                Some(end) => end,
+                // A running timer counts toward today/week while its length is
+                // still unknown for billing.
+                None => now.max(entry.start_at),
+            };
+            if end_at < entry.start_at {
+                continue;
+            }
+            summary.week_seconds = summary
+                .week_seconds
+                .saturating_add(end_at.saturating_sub(entry.start_at.max(week_start)).max(0));
+            summary.today_seconds = summary.today_seconds.saturating_add(
+                end_at
+                    .min(today_end)
+                    .saturating_sub(entry.start_at.max(today_start))
+                    .max(0),
+            );
+
+            // Billing split (Bonsai pattern: Unbilled vs Billed lifetime).
+            // Today/Week above include everything; here only stopped, billable,
+            // hourly entries count toward an amount.
+            if !entry.billable || entry.is_running() {
+                continue;
+            }
+            let Some(project) = projects.iter().find(|p| p.id == entry.project_id) else {
+                continue;
+            };
+            if project.billing != BillingType::Hourly {
+                continue;
+            }
+            let Some(stopped) = entry.duration_seconds() else {
+                continue;
+            };
+            if entry.is_invoiced() {
+                let amount = match entry.billed_cents {
+                    Some(cents) => cents,
+                    None => amount_for_seconds(stopped, project.hourly_rate_cents)?,
+                };
+                summary.billed_seconds = summary.billed_seconds.saturating_add(stopped);
+                summary.billed_cents = summary
+                    .billed_cents
+                    .checked_add(amount)
+                    .ok_or(DomainError::Overflow)?;
+            } else {
+                let amount = amount_for_seconds(stopped, project.hourly_rate_cents)?;
+                summary.unbilled_seconds = summary.unbilled_seconds.saturating_add(stopped);
+                summary.unbilled_cents = summary
+                    .unbilled_cents
+                    .checked_add(amount)
+                    .ok_or(DomainError::Overflow)?;
+            }
+        }
+        Ok(summary)
     }
 }
 
@@ -393,6 +488,7 @@ mod tests {
             end_at: end,
             billable: true,
             invoice_id: None,
+            billed_cents: None,
         }
     }
 
@@ -645,5 +741,86 @@ mod tests {
         assert!(e.ensure_editable().is_ok());
         e.invoice_id = Some(1);
         assert_eq!(e.ensure_editable(), Err(DomainError::EntryLocked(5)));
+    }
+
+    #[test]
+    fn time_summary_groups_today_week_and_unbilled_amount() {
+        let midnight = iso_date_to_unix_seconds("2024-03-04").unwrap();
+        let now = midnight + 9 * 3_600;
+        let projects = vec![project(BillingType::Hourly, 10_000)];
+        let mut unbilled_today = entry(1, now - 3_600, Some(now));
+        unbilled_today.project_id = 1;
+        let mut old = entry(2, now - 10 * 86_400, Some(now - 10 * 86_400 + 1_800));
+        old.project_id = 1;
+        let mut running = entry(3, now - 600, None);
+        running.project_id = 1;
+        let mut invoiced = entry(4, now - 7_200, Some(now - 3_600));
+        invoiced.project_id = 1;
+        invoiced.invoice_id = Some(9);
+
+        let summary =
+            TimeSummary::summarize(&[unbilled_today, old, running, invoiced], &projects, now)
+                .unwrap();
+        // Today: 1h stopped + 10m running + 1h invoiced. Week: same plus the
+        // 30m entry from 10 days ago is excluded. Unbilled is lifetime: the
+        // 1h entry from today plus the 30m entry from 10 days ago.
+        assert_eq!(summary.today_seconds, 3_600 + 600 + 3_600);
+        assert_eq!(summary.week_seconds, 3_600 + 600 + 3_600);
+        // Unbilled: only the stopped, billable, uninvoiced hourly entries.
+        assert_eq!(summary.unbilled_seconds, 3_600 + 1_800);
+        assert_eq!(summary.unbilled_cents, 10_000 + 5_000);
+        // Billed: stopped, billable, invoiced hourly entries (Bonsai split).
+        assert_eq!(summary.billed_seconds, 3_600);
+        assert_eq!(summary.billed_cents, 10_000);
+    }
+
+    #[test]
+    fn time_summary_skips_non_billable_and_fixed_price() {
+        let midnight = iso_date_to_unix_seconds("2024-03-04").unwrap();
+        let now = midnight + 9 * 3_600;
+        let mut fixed = project(BillingType::FixedPrice, 0);
+        fixed.id = 2;
+        let projects = vec![project(BillingType::Hourly, 10_000), fixed];
+        let mut non_billable = entry(1, now - 3_600, Some(now));
+        non_billable.project_id = 1;
+        non_billable.billable = false;
+        let mut fixed_entry = entry(2, now - 3_600, Some(now));
+        fixed_entry.project_id = 2;
+
+        let summary = TimeSummary::summarize(&[non_billable, fixed_entry], &projects, now).unwrap();
+        assert_eq!(summary.today_seconds, 7_200);
+        assert_eq!(summary.week_seconds, 7_200);
+        assert_eq!(summary.unbilled_seconds, 0);
+        assert_eq!(summary.unbilled_cents, 0);
+        assert_eq!(summary.billed_seconds, 0);
+        assert_eq!(summary.billed_cents, 0);
+    }
+
+    #[test]
+    fn time_summary_splits_midnight_crossing_and_uses_snapshotted_billed_cents() {
+        let midnight = iso_date_to_unix_seconds("2024-03-04").unwrap();
+        let now = midnight + 1_800; // 00:30 today
+        // Project rate updated to 200.00/hr after invoice was created at 100.00/hr.
+        let projects = vec![project(BillingType::Hourly, 20_000)];
+        let mut invoiced = entry(1, midnight - 7_200, Some(midnight - 3_600));
+        invoiced.invoice_id = Some(5);
+        invoiced.billed_cents = Some(10_000);
+        // Running timer started 30m before midnight, now 30m after midnight.
+        let running_overnight = entry(2, midnight - 1_800, None);
+
+        // Stopped entry crossing week_start boundary: 30m before week_start, 30m inside.
+        let week_start = iso_date_to_unix_seconds(&add_days("2024-03-04", -6).unwrap()).unwrap();
+        let week_crossing = entry(3, week_start - 1_800, Some(week_start + 1_800));
+
+        let summary = TimeSummary::summarize(
+            &[invoiced, running_overnight, week_crossing],
+            &projects,
+            now,
+        )
+        .unwrap();
+        assert_eq!(summary.today_seconds, 1_800);
+        assert_eq!(summary.week_seconds, 3_600 + 3_600 + 1_800);
+        assert_eq!(summary.billed_seconds, 3_600);
+        assert_eq!(summary.billed_cents, 10_000);
     }
 }

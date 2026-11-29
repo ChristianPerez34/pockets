@@ -226,6 +226,9 @@ impl Store {
         Self::init(conn)
     }
 
+    /// Test-only helper (used by shell/ui tests); allowed dead in non-test
+    /// builds to keep `cargo check --bin pockets` clean.
+    #[allow(dead_code)]
     pub fn open_in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }
@@ -379,6 +382,8 @@ impl Store {
     }
 
     /// Total tracked seconds for stopped entries on a project.
+    /// Test-only in the binary; allowed dead in non-test builds.
+    #[allow(dead_code)]
     pub fn project_total_seconds(&self, project_id: Id) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT COALESCE(SUM(end_at - start_at), 0) FROM time_entries
@@ -394,7 +399,8 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, project_id, description, start_at, end_at, billable, invoice_id
+                "SELECT id, project_id, description, start_at, end_at, billable, invoice_id,
+                        NULL AS billed_cents
                  FROM time_entries WHERE end_at IS NULL",
                 [],
                 row_to_entry,
@@ -499,7 +505,8 @@ impl Store {
     pub fn get_entry(&self, id: Id) -> Result<TimeEntry> {
         self.conn
             .query_row(
-                "SELECT id, project_id, description, start_at, end_at, billable, invoice_id
+                "SELECT id, project_id, description, start_at, end_at, billable, invoice_id,
+                        NULL AS billed_cents
                  FROM time_entries WHERE id = ?1",
                 [id],
                 row_to_entry,
@@ -511,13 +518,19 @@ impl Store {
             })
     }
 
-    pub fn list_entries(&self, project_id: Id) -> Result<Vec<TimeEntry>> {
+    /// All entries across projects, newest first. Used by the Time page for the
+    /// day-grouped history and the Today / Week / Unbilled summary.
+    pub fn list_all_entries(&self) -> Result<Vec<TimeEntry>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, project_id, description, start_at, end_at, billable, invoice_id
-             FROM time_entries WHERE project_id = ?1
-             ORDER BY start_at DESC",
+            "SELECT t.id, t.project_id, t.description, t.start_at, t.end_at, t.billable, t.invoice_id,
+                    (SELECT l.amount_cents FROM invoice_lines l
+                     WHERE l.invoice_id = t.invoice_id
+                       AND l.source_kind = 'time_entry'
+                       AND l.source_id = t.id) AS billed_cents
+             FROM time_entries t
+             ORDER BY t.start_at DESC",
         )?;
-        let rows = stmt.query_map([project_id], row_to_entry)?;
+        let rows = stmt.query_map([], row_to_entry)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -595,6 +608,8 @@ impl Store {
     }
 
     /// Sum of all milestone prices on a project. This is the fixed-price project total.
+    /// Test-only in the binary; allowed dead in non-test builds.
+    #[allow(dead_code)]
     pub fn project_milestone_total(&self, project_id: Id) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT COALESCE(SUM(amount_cents), 0) FROM milestones WHERE project_id = ?1",
@@ -977,6 +992,8 @@ impl Store {
     /// Creates a new unnumbered draft for the same client, copying the client's
     /// payment terms and the header snapshot. No lines are copied, and the
     /// number stays NULL because `number` is unique when set.
+    /// Test-only in the binary; allowed dead in non-test builds.
+    #[allow(dead_code)]
     pub fn duplicate_invoice_draft(&mut self, source_id: Id, issue_date: &str) -> Result<Id> {
         let source = self.get_invoice(source_id)?;
         let tx = self
@@ -1096,7 +1113,8 @@ fn query_project(conn: &Connection, id: Id) -> Result<Project> {
 
 fn unbilled_entries(conn: &Connection, project_id: Id) -> Result<Vec<TimeEntry>> {
     let mut stmt = conn.prepare(
-        "SELECT id, project_id, description, start_at, end_at, billable, invoice_id
+        "SELECT id, project_id, description, start_at, end_at, billable, invoice_id,
+                NULL AS billed_cents
          FROM time_entries
          WHERE project_id = ?1 AND invoice_id IS NULL AND end_at IS NOT NULL
          ORDER BY start_at",
@@ -1141,6 +1159,7 @@ fn row_to_entry(row: &Row) -> rusqlite::Result<TimeEntry> {
         end_at: row.get("end_at")?,
         billable: row.get::<_, i64>("billable")? != 0,
         invoice_id: row.get("invoice_id")?,
+        billed_cents: row.get("billed_cents")?,
     })
 }
 
@@ -1360,7 +1379,7 @@ mod tests {
 
         // Non-billable entry is still unbilled.
         let unbilled: Vec<_> = store
-            .list_entries(project)
+            .list_all_entries()
             .unwrap()
             .into_iter()
             .filter(|e| !e.is_invoiced())
@@ -1596,7 +1615,7 @@ mod tests {
             .unwrap();
         assert!(store.send_invoice(id, 2).is_err());
         let unbilled: Vec<_> = store
-            .list_entries(project)
+            .list_all_entries()
             .unwrap()
             .into_iter()
             .filter(|e| !e.is_invoiced())
