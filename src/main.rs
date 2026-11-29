@@ -5,8 +5,9 @@ mod ui;
 use std::{collections::BTreeMap, env, fs, path::PathBuf, time::Duration};
 
 use gpui::{
-    App, Application, AsyncWindowContext, Context, FocusHandle, InteractiveElement, KeyDownEvent,
-    MouseButton, Render, Window, WindowOptions, div, prelude::*, px, rgb,
+    App, Application, AssetSource, AsyncWindowContext, Context, FocusHandle, InteractiveElement,
+    KeyDownEvent, MouseButton, Render, SharedString, Window, WindowOptions, div, prelude::*, px,
+    rgb,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -521,7 +522,7 @@ impl Shell {
                     .items_center()
                     .gap_3()
                     .child(ui::nav_accent(selected))
-                    .child(ui::nav_icon(icon))
+                    .child(ui::nav_icon(icon, selected))
                     .child(label),
             )
             .on_mouse_down(
@@ -2447,18 +2448,43 @@ impl Render for Shell {
             .flex()
             .flex_col()
             .gap_2()
-            .child(self.navigation_button(Page::Overview, "⌂", "Overview".to_string(), cx))
-            .child(self.navigation_button(Page::Time, "◷", "Time tracking".to_string(), cx))
-            .child(self.navigation_button(Page::Clients, "●", "Clients".to_string(), cx))
-            .child(self.navigation_button(Page::Projects, "▦", "Projects".to_string(), cx))
+            .child(self.navigation_button(
+                Page::Overview,
+                "icons/overview.svg",
+                "Overview".to_string(),
+                cx,
+            ))
+            .child(self.navigation_button(
+                Page::Time,
+                "icons/time.svg",
+                "Time tracking".to_string(),
+                cx,
+            ))
+            .child(self.navigation_button(
+                Page::Clients,
+                "icons/clients.svg",
+                "Clients".to_string(),
+                cx,
+            ))
+            .child(self.navigation_button(
+                Page::Projects,
+                "icons/projects.svg",
+                "Projects".to_string(),
+                cx,
+            ))
             .child(self.navigation_button(
                 Page::Invoices,
-                "▤",
+                "icons/invoices.svg",
                 invoice_label.clone(),
                 cx,
             ));
 
-        let settings_nav = self.navigation_button(Page::Settings, "⚙", "Settings".to_string(), cx);
+        let settings_nav = self.navigation_button(
+            Page::Settings,
+            "icons/settings.svg",
+            "Settings".to_string(),
+            cx,
+        );
         let database_label = if self.store.is_some() {
             "Local database connected"
         } else {
@@ -2933,7 +2959,41 @@ fn invoice_html(document: &storage::InvoiceDocument) -> String {
 }
 
 fn main() {
-    Application::new().run(|cx: &mut App| {
+    struct PocketsAssets {
+        base: PathBuf,
+    }
+
+    impl AssetSource for PocketsAssets {
+        fn load(
+            &self,
+            path: &str,
+        ) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+            fs::read(self.base.join(path))
+                .map(|data| Some(std::borrow::Cow::Owned(data)))
+                .map_err(|error| error.into())
+        }
+
+        fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+            fs::read_dir(self.base.join(path))
+                .map(|entries| {
+                    entries
+                        .filter_map(|entry| {
+                            entry
+                                .ok()
+                                .and_then(|entry| entry.file_name().into_string().ok())
+                                .map(SharedString::from)
+                        })
+                        .collect()
+                })
+                .map_err(|error| error.into())
+        }
+    }
+
+    Application::new()
+        .with_assets(PocketsAssets {
+            base: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets"),
+        })
+        .run(|cx: &mut App| {
         let (store, data_dir, db_status) = match app_data_dir() {
             Ok(data_dir) => {
                 let path = data_dir.join("pockets.db");

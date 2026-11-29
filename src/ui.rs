@@ -1,4 +1,4 @@
-use gpui::{Div, FontWeight, div, px, rgb};
+use gpui::{Div, FontWeight, div, px, rgb, svg};
 use gpui::prelude::*;
 
 // Pockets design tokens (dark sidebar kept)
@@ -200,16 +200,26 @@ pub fn nav_accent(selected: bool) -> Div {
     })
 }
 
-pub fn nav_icon(glyph: &str) -> Div {
-    // Centralized unicode slot: fixed 22px box preserves row height so
-    // swapping to svg().path() later is a one-place change.
+pub fn nav_icon(path: &str, selected: bool) -> Div {
+    // File-based SVG: 16px glyph inside fixed 22px box preserves row height
+    // so NAV pitch stays 56px. text_color is required — paint_svg tints via
+    // MonochromeSprite using style.text.color.
     div()
         .w(px(22.))
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(16.))
-        .child(glyph.to_string())
+        .child(
+            svg()
+                .path(path.to_string())
+                .w(px(16.))
+                .h(px(16.))
+                .text_color(if selected {
+                    rgb(SIDEBAR_TEXT)
+                } else {
+                    rgb(SIDEBAR_TEXT_IDLE)
+                }),
+        )
 }
 
 pub fn btn_primary() -> Div {
