@@ -1,5 +1,6 @@
 mod domain;
 mod storage;
+mod ui;
 
 use std::{collections::BTreeMap, env, fs, path::PathBuf, time::Duration};
 
@@ -468,19 +469,12 @@ impl Shell {
         } else {
             value
         };
-        let input = div()
-            .flex_grow()
-            .p_3()
-            .rounded_md()
-            .border_1()
-            .border_color(if active { rgb(0x4d8978) } else { rgb(0xd9e1dd) })
-            .bg(if active { rgb(0xffffff) } else { rgb(0xf7f9f7) })
+        let input = ui::input_box(active)
             .text_color(if has_value || active {
                 rgb(0x203a34)
             } else {
                 rgb(0x7d8d87)
             })
-            .cursor_text()
             .child(text)
             .on_mouse_down(
                 MouseButton::Left,
@@ -493,7 +487,7 @@ impl Shell {
             );
         let mut controls = div().flex().gap_2().child(input);
         if has_value {
-            controls = controls.child(div().p_2().bg(rgb(0xe7e5e4)).child("Clear").on_mouse_down(
+            controls = controls.child(ui::chip_clear().child("Clear").on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
                     this.field_value_mut(field).clear();
@@ -508,7 +502,7 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_1()
-            .child(label.to_string())
+            .child(ui::field_label(label.to_string()))
             .child(controls)
     }
 
@@ -516,23 +510,22 @@ impl Shell {
         &self,
         page: Page,
         icon: &'static str,
-        label: &'static str,
+        label: String,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let active = self.page == page;
-        div()
-            .w_full()
-            .p_3()
-            .rounded_md()
-            .bg(if active { rgb(0x254b42) } else { rgb(0x142b28) })
-            .text_color(if active { rgb(0xffffff) } else { rgb(0xb8c9c4) })
-            .cursor_pointer()
+        let selected = self.page == page;
+        ui::nav_row(selected)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(div().w(px(22.)).child(icon))
+                    .child(
+                        div()
+                            .w(px(22.))
+                            .text_size(px(16.))
+                            .child(icon),
+                    )
                     .child(label),
             )
             .on_mouse_down(
@@ -579,12 +572,7 @@ impl Shell {
         label: &'static str,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        div()
-            .p_3()
-            .rounded_md()
-            .bg(rgb(0x254b42))
-            .text_color(rgb(0xffffff))
-            .cursor_pointer()
+        ui::btn_primary()
             .child(label)
             .on_mouse_down(
                 MouseButton::Left,
@@ -603,10 +591,8 @@ impl Shell {
         label: String,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let active = self.selected_project_id == Some(id);
-        div()
-            .p_2()
-            .bg(if active { rgb(0xd6d3d1) } else { rgb(0xe7e5e4) })
+        let selected = self.selected_project_id == Some(id);
+        ui::selectable_row(selected)
             .child(label)
             .on_mouse_down(
                 MouseButton::Left,
@@ -1301,58 +1287,25 @@ impl Shell {
             .flex()
             .gap_3()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .flex_grow()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgb(0xffffff))
-                    .child("Clients")
-                    .child(
-                        div()
-                            .text_size(px(24.))
-                            .text_color(rgb(0x183630))
-                            .child(self.clients.len().to_string()),
-                    )
-                    .child("Your client records"),
+                ui::metric_card()
+                    .child(ui::metric_label("Clients"))
+                    .child(ui::metric_value(self.clients.len().to_string()))
+                    .child(ui::card_subtitle("Your client records".to_string())),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .flex_grow()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgb(0xffffff))
-                    .child("Projects")
-                    .child(
-                        div()
-                            .text_size(px(24.))
-                            .text_color(rgb(0x183630))
-                            .child(self.projects.len().to_string()),
-                    )
-                    .child("Work in progress"),
+                ui::metric_card()
+                    .child(ui::metric_label("Projects"))
+                    .child(ui::metric_value(self.projects.len().to_string()))
+                    .child(ui::card_subtitle("Work in progress".to_string())),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .flex_grow()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgb(0xffffff))
-                    .child("Outstanding")
-                    .child(
-                        div()
-                            .text_size(px(24.))
-                            .text_color(rgb(0x183630))
-                            .child(format_money(outstanding_cents, &self.currency)),
-                    )
-                    .child("Draft and sent invoices"),
+                ui::metric_card()
+                    .child(ui::metric_label("Outstanding"))
+                    .child(ui::metric_value(format_money(
+                        outstanding_cents,
+                        &self.currency,
+                    )))
+                    .child(ui::card_subtitle("Draft and sent invoices".to_string())),
             );
 
         let timer_summary = if let Some(timer) = &self.running_timer {
@@ -1377,19 +1330,8 @@ impl Shell {
             .flex_col()
             .gap_4()
             .child(
-                div()
-                    .p_5()
-                    .rounded_lg()
-                    .bg(rgb(0xe3eee9))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(22.))
-                            .text_color(rgb(0x183630))
-                            .child(business),
-                    )
+                ui::hero_card()
+                    .child(ui::card_title(business))
                     .child(if self.business_name.trim().is_empty() {
                         "Add your business details to prepare your first invoice."
                     } else {
@@ -1398,29 +1340,17 @@ impl Shell {
             )
             .child(metrics)
             .child(
-                div()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgb(0xffffff))
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child("Quick access")
+                ui::card()
+                    .child(ui::card_title("Quick access".to_string()))
                     .child(quick_actions),
             )
             .child(
-                div()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgb(0xffffff))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(if self.running_timer.is_some() {
-                        "Timer in progress"
+                ui::card()
+                    .child(ui::card_title(if self.running_timer.is_some() {
+                        "Timer in progress".to_string()
                     } else {
-                        "Time tracking"
-                    })
+                        "Time tracking".to_string()
+                    }))
                     .child(timer_summary)
                     .child(self.action_button(Page::Time, "Open time tracking", cx)),
             )
@@ -1432,13 +1362,7 @@ impl Shell {
             let id = client.id;
             let selected = self.selected_client_id == Some(id);
             let label = format!("{}{}", if selected { "✓  " } else { "" }, client.name);
-            let select_button = div()
-                .p_2()
-                .bg(if selected {
-                    rgb(0xd6d3d1)
-                } else {
-                    rgb(0xe7e5e4)
-                })
+            let select_button = ui::selectable_row(selected)
                 .child(label)
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1447,7 +1371,7 @@ impl Shell {
                         cx.notify();
                     }),
                 );
-            let edit_button = div().p_2().bg(rgb(0xe7e5e4)).child("Edit").on_mouse_down(
+            let edit_button = ui::btn_secondary().child("Edit").on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     this.begin_edit_client(id);
@@ -1467,9 +1391,7 @@ impl Shell {
             .child(self.text_field("Billing address", Field::ClientAddress, cx))
             .child(self.text_field("Payment terms (days)", Field::PaymentTerms, cx))
             .child(
-                div()
-                    .p_2()
-                    .bg(rgb(0xd6d3d1))
+                ui::btn_primary()
                     .child(if self.editing_client.is_some() {
                         "Save client changes"
                     } else {
@@ -1485,9 +1407,7 @@ impl Shell {
             );
         if self.editing_client.is_some() {
             client_form = client_form.child(
-                div()
-                    .p_2()
-                    .bg(rgb(0xe7e5e4))
+                ui::btn_secondary()
                     .child("Cancel client edit")
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1516,7 +1436,7 @@ impl Shell {
                 .gap_2()
                 .child(self.project_button(id, label, cx));
             if selected {
-                row = row.child(div().p_2().bg(rgb(0xe7e5e4)).child("Edit").on_mouse_down(
+                row = row.child(ui::btn_secondary().child("Edit").on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         this.begin_edit_project(id);
@@ -1532,15 +1452,7 @@ impl Shell {
             let id = client.id;
             let selected = self.selected_client_id == Some(id);
             client_picker = client_picker.child(
-                div()
-                    .p_2()
-                    .rounded_md()
-                    .bg(if selected {
-                        rgb(0xdce9e5)
-                    } else {
-                        rgb(0xf1f5f3)
-                    })
-                    .text_color(rgb(0x24463e))
+                ui::selectable_row(selected)
                     .child(client.name.clone())
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1575,9 +1487,7 @@ impl Shell {
             .child(format!("For client: {selected_client}"))
             .child(self.text_field("Project name *", Field::ProjectName, cx))
             .child(
-                div()
-                    .p_2()
-                    .bg(rgb(0xe7e5e4))
+                ui::btn_secondary()
                     .child(billing_label)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1604,9 +1514,7 @@ impl Shell {
             );
         }
         project_form = project_form.child(
-            div()
-                .p_2()
-                .bg(rgb(0xd6d3d1))
+            ui::btn_primary()
                 .child(if self.editing_project.is_some() {
                     "Save project changes"
                 } else {
@@ -1622,9 +1530,7 @@ impl Shell {
         );
         if self.editing_project.is_some() {
             project_form = project_form.child(
-                div()
-                    .p_2()
-                    .bg(rgb(0xe7e5e4))
+                ui::btn_secondary()
                     .child("Cancel project edit")
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1662,9 +1568,7 @@ impl Shell {
                     ));
                     if milestone.invoice_id.is_none() && !milestone.is_delivered() {
                         row = row.child(
-                            div()
-                                .p_2()
-                                .bg(rgb(0xe7e5e4))
+                            ui::btn_secondary()
                                 .child("Mark delivered")
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -1677,9 +1581,7 @@ impl Shell {
                     }
                     if milestone.invoice_id.is_none() {
                         row = row.child(
-                            div()
-                                .p_2()
-                                .bg(rgb(0xe7e5e4))
+                            ui::btn_secondary()
                                 .child("Edit amount")
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -1709,9 +1611,7 @@ impl Shell {
                         "Editing an existing milestone changes its amount; its name is unchanged.",
                     )
                     .child(
-                        div()
-                            .p_2()
-                            .bg(rgb(0xd6d3d1))
+                        ui::btn_primary()
                             .child(save_label)
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -1744,34 +1644,19 @@ impl Shell {
                 .flex_col()
                 .gap_4()
                 .child(
-                    div()
-                        .p_4()
-                        .rounded_lg()
-                        .bg(rgb(0xffffff))
-                        .flex()
-                        .flex_col()
+                    ui::card()
                         .gap_3()
                         .child("Choose a client")
                         .child(client_picker),
                 )
                 .child(
-                    div()
-                        .p_4()
-                        .rounded_lg()
-                        .bg(rgb(0xffffff))
-                        .flex()
-                        .flex_col()
+                    ui::card()
                         .gap_3()
                         .child("Project list")
                         .child(project_list),
                 )
                 .child(
-                    div()
-                        .p_4()
-                        .rounded_lg()
-                        .bg(rgb(0xffffff))
-                        .flex()
-                        .flex_col()
+                    ui::card()
                         .gap_3()
                         .child(if self.editing_project.is_some() {
                             "Edit project"
@@ -1781,12 +1666,7 @@ impl Shell {
                         .child(project_form),
                 )
                 .child(
-                    div()
-                        .p_4()
-                        .rounded_lg()
-                        .bg(rgb(0xffffff))
-                        .flex()
-                        .flex_col()
+                    ui::card()
                         .gap_3()
                         .child(milestone_panel),
                 )
@@ -1801,23 +1681,13 @@ impl Shell {
                 .flex_col()
                 .gap_4()
                 .child(
-                    div()
-                        .p_4()
-                        .rounded_lg()
-                        .bg(rgb(0xffffff))
-                        .flex()
-                        .flex_col()
+                    ui::card()
                         .gap_3()
                         .child("Your clients")
                         .child(client_list),
                 )
                 .child(
-                    div()
-                        .p_4()
-                        .rounded_lg()
-                        .bg(rgb(0xffffff))
-                        .flex()
-                        .flex_col()
+                    ui::card()
                         .gap_3()
                         .child(if self.editing_client.is_some() {
                             "Edit client details"
@@ -1973,9 +1843,7 @@ impl Shell {
                     format_timestamp_utc(timer.start_at),
                 ))
                 .child(
-                    div()
-                        .p_2()
-                        .bg(rgb(0xd6d3d1))
+                    ui::btn_primary()
                         .child("Stop timer")
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1993,9 +1861,7 @@ impl Shell {
                 .child(selected_target)
                 .child(self.text_field("What are you working on?", Field::TimerDescription, cx))
                 .child(
-                    div()
-                        .p_2()
-                        .bg(rgb(0xd6d3d1))
+                    ui::btn_primary()
                         .child("Start timer")
                         .on_mouse_down(
                             MouseButton::Left,
@@ -2022,9 +1888,7 @@ impl Shell {
             .child(self.text_field("End date (YYYY-MM-DD, UTC)", Field::ManualEndDate, cx))
             .child(self.text_field("End time (HH:MM or HH:MM:SS, UTC)", Field::ManualEnd, cx))
             .child(
-                div()
-                    .p_2()
-                    .bg(rgb(0xe7e5e4))
+                ui::btn_secondary()
                     .child(billable_label)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2035,9 +1899,7 @@ impl Shell {
                     ),
             )
             .child(
-                div()
-                    .p_2()
-                    .bg(rgb(0xd6d3d1))
+                ui::btn_primary()
                     .child(if self.editing_entry.is_some() {
                         "Save time entry changes"
                     } else {
@@ -2053,9 +1915,7 @@ impl Shell {
             );
         if self.editing_entry.is_some() {
             manual_form = manual_form.child(
-                div()
-                    .p_2()
-                    .bg(rgb(0xe7e5e4))
+                ui::btn_secondary()
                     .child("Cancel time entry edit")
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2183,7 +2043,7 @@ impl Shell {
                 );
                 if !entry.is_running() && !entry.is_invoiced() {
                     let id = entry.id;
-                    row = row.child(div().p_2().bg(rgb(0xe7e5e4)).child("Edit").on_mouse_down(
+                    row = row.child(ui::btn_secondary().child("Edit").on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             this.begin_edit_entry(id);
@@ -2202,12 +2062,7 @@ impl Shell {
             .flex_col()
             .gap_4()
             .child(
-                div()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgb(0xffffff))
-                    .flex()
-                    .flex_col()
+                ui::card()
                     .gap_3()
                     .child("Summary")
                     .child(summary_card)
@@ -2248,23 +2103,13 @@ impl Shell {
                     .child(timer_panel),
             )
             .child(
-                div()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgb(0xffffff))
-                    .flex()
-                    .flex_col()
+                ui::card()
                     .gap_3()
                     .child("Choose a project")
                     .child(project_selection),
             )
             .child(
-                div()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgb(0xffffff))
-                    .flex()
-                    .flex_col()
+                ui::card()
                     .gap_3()
                     .child(if self.editing_entry.is_some() {
                         "Edit time entry"
@@ -2274,12 +2119,7 @@ impl Shell {
                     .child(manual_form),
             )
             .child(
-                div()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgb(0xffffff))
-                    .flex()
-                    .flex_col()
+                ui::card()
                     .gap_3()
                     .child(format!("History · {stopped_count}"))
                     .child(if stopped_count == 0 {
@@ -2323,9 +2163,7 @@ impl Shell {
             .child("Create a draft from unbilled work for the selected project.")
             .child(self.text_field("Issue date (YYYY-MM-DD)", Field::InvoiceDate, cx))
             .child(
-                div()
-                    .p_2()
-                    .bg(rgb(0xd6d3d1))
+                ui::btn_primary()
                     .child("Create invoice draft")
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2389,9 +2227,7 @@ impl Shell {
             }
             let mut actions = div().flex().flex_col().gap_2();
             actions = actions.child(
-                div()
-                    .p_2()
-                    .bg(rgb(0xd6d3d1))
+                ui::btn_primary()
                     .child("Export invoice HTML")
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2404,9 +2240,7 @@ impl Shell {
             match invoice.status {
                 domain::InvoiceStatus::Draft => {
                     actions = actions.child(
-                        div()
-                            .p_2()
-                            .bg(rgb(0xe7e5e4))
+                        ui::btn_secondary()
                             .child("Assign number & mark sent (does not email)")
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -2419,9 +2253,7 @@ impl Shell {
                     if self.confirm_cancel_invoice {
                         actions = actions
                             .child(
-                                div()
-                                    .p_2()
-                                    .bg(rgb(0xe7e5e4))
+                                ui::btn_danger()
                                     .child("Confirm cancel draft and release items")
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -2432,9 +2264,7 @@ impl Shell {
                                     ),
                             )
                             .child(
-                                div()
-                                    .p_2()
-                                    .bg(rgb(0xe7e5e4))
+                                ui::btn_secondary()
                                     .child("Keep draft")
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -2446,9 +2276,7 @@ impl Shell {
                             );
                     } else {
                         actions = actions.child(
-                            div()
-                                .p_2()
-                                .bg(rgb(0xe7e5e4))
+                            ui::btn_danger()
                                 .child("Cancel draft…")
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -2462,9 +2290,7 @@ impl Shell {
                 }
                 domain::InvoiceStatus::Sent => {
                     actions = actions.child(
-                        div()
-                            .p_2()
-                            .bg(rgb(0xe7e5e4))
+                        ui::btn_secondary()
                             .child("Mark paid")
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -2523,35 +2349,20 @@ impl Shell {
             .flex_col()
             .gap_4()
             .child(
-                div()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgb(0xffffff))
-                    .flex()
-                    .flex_col()
+                ui::card()
                     .gap_3()
                     .child("Create a new draft")
                     .child(project_selection)
                     .child(create_panel),
             )
             .child(
-                div()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgb(0xffffff))
-                    .flex()
-                    .flex_col()
+                ui::card()
                     .gap_3()
                     .child("Invoice history")
                     .child(invoice_list),
             )
             .child(
-                div()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgb(0xffffff))
-                    .flex()
-                    .flex_col()
+                ui::card()
                     .gap_3()
                     .child("Invoice details")
                     .child(detail),
@@ -2564,12 +2375,7 @@ impl Shell {
             .flex_col()
             .gap_4()
             .child(
-                div()
-                    .p_5()
-                    .rounded_lg()
-                    .bg(rgb(0xe3eee9))
-                    .flex()
-                    .flex_col()
+                ui::hero_card()
                     .gap_2()
                     .child(if self.business_name.trim().is_empty() {
                         "Let’s set up your workspace"
@@ -2579,12 +2385,7 @@ impl Shell {
                     .child("These details appear on new invoices. You can update them at any time."),
             )
             .child(
-                div()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgb(0xffffff))
-                    .flex()
-                    .flex_col()
+                ui::card()
                     .gap_3()
                     .child(self.text_field("Business or trading name *", Field::BusinessName, cx))
                     .child(self.text_field("Business address", Field::BusinessAddress, cx))
@@ -2636,65 +2437,64 @@ impl Render for Shell {
             Page::Settings => content.child(self.settings_content(cx)),
         };
 
+        let draft_count = self
+            .invoices
+            .iter()
+            .filter(|i| i.status != domain::InvoiceStatus::Paid)
+            .count();
+        let invoice_label = if draft_count > 0 {
+            format!("Invoices · {draft_count}")
+        } else {
+            "Invoices".to_string()
+        };
         let navigation = div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(self.navigation_button(Page::Overview, "⌂", "Overview", cx))
-            .child(self.navigation_button(Page::Time, "◷", "Time tracking", cx))
-            .child(self.navigation_button(Page::Clients, "●", "Clients", cx))
-            .child(self.navigation_button(Page::Projects, "▦", "Projects", cx))
-            .child(self.navigation_button(Page::Invoices, "▤", "Invoices", cx));
+            .child(self.navigation_button(Page::Overview, "⌂", "Overview".to_string(), cx))
+            .child(self.navigation_button(Page::Time, "◷", "Time tracking".to_string(), cx))
+            .child(self.navigation_button(Page::Clients, "●", "Clients".to_string(), cx))
+            .child(self.navigation_button(Page::Projects, "▦", "Projects".to_string(), cx))
+            .child(self.navigation_button(
+                Page::Invoices,
+                "▤",
+                invoice_label.clone(),
+                cx,
+            ));
 
-        let settings_nav = self.navigation_button(Page::Settings, "⚙", "Settings", cx);
+        let settings_nav = self.navigation_button(Page::Settings, "⚙", "Settings".to_string(), cx);
         let database_label = if self.store.is_some() {
             "Local database connected"
         } else {
             "Database unavailable"
         };
-        let sidebar = div()
-            .w(px(232.))
-            .h_full()
-            .p_4()
-            .bg(rgb(0x102622))
-            .flex()
-            .flex_col()
-            .gap_5()
+        let sidebar = ui::sidebar()
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
                     .p_2()
-                    .child(
-                        div()
-                            .text_size(px(22.))
-                            .text_color(rgb(0xffffff))
-                            .child("POCKETS"),
-                    )
-                    .child(div().text_color(rgb(0xaac0b9)).child("Freelance workspace")),
+                    .child(ui::brand_title("POCKETS"))
+                    .child(ui::brand_subtitle("Freelance workspace")),
             )
-            .child(div().text_color(rgb(0x8fa9a1)).child("WORKSPACE"))
+            .child(ui::section_label("Workspace"))
             .child(navigation)
             .child(div().flex_grow())
             .child(settings_nav)
-            .child(div().p_2().text_color(rgb(0x8fa9a1)).child(database_label));
+            .child(
+                div()
+                    .p_2()
+                    .text_size(px(12.))
+                    .text_color(rgb(0x8fa9a1))
+                    .child(database_label),
+            );
 
         let (title, description) = self.page_heading();
         let timer_status = if self.running_timer.is_some() {
-            div()
-                .p_2()
-                .rounded_md()
-                .bg(rgb(0xdce9e5))
-                .text_color(rgb(0x24463e))
-                .child("Timer running")
+            ui::status_pill().child("● Timer running")
         } else {
-            div()
-                .p_2()
-                .rounded_md()
-                .bg(rgb(0xffffff))
-                .text_color(rgb(0x5b6f69))
-                .child("Ready")
+            ui::idle_pill().child("○ Ready")
         };
         let page_header = div()
             .flex()
@@ -2705,13 +2505,8 @@ impl Render for Shell {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(26.))
-                            .text_color(rgb(0x183630))
-                            .child(title),
-                    )
-                    .child(div().text_color(rgb(0x5b6f69)).child(description)),
+                    .child(ui::page_title(title.to_string()))
+                    .child(ui::page_desc(description.to_string())),
             )
             .child(timer_status);
 
@@ -3967,7 +3762,7 @@ mod ui_click_tests {
     const NAV_FIRST_CENTER_Y: f32 = 196.0;
     const NAV_ITEM_PITCH: f32 = 56.0;
     // The Settings item is pushed to the bottom of the rail by a flex spacer.
-    const NAV_SETTINGS_CENTER_Y: f32 = 632.0;
+    const NAV_SETTINGS_CENTER_Y: f32 = 640.0;
     // The content column starts at x = 232 (rail) + 24 (p_6) = 256, so x=400
     // lands inside a full-width form input. These are input centres that were
     // verified by clicking them, not a derived pitch.
@@ -3975,12 +3770,12 @@ mod ui_click_tests {
     const FIELD_BUSINESS_NAME_Y: f32 = 320.0;
     const FIELD_BUSINESS_ADDRESS_Y: f32 = 420.0;
     const FIELD_CURRENCY_Y: f32 = 600.0;
-    const FIELD_INVOICE_PREFIX_Y: f32 = 700.0;
+    const FIELD_INVOICE_PREFIX_Y: f32 = 670.0;
 
-    // "Save settings" sits at y≈798, below the fold of the 760px test window.
-    // The content column is top-anchored, so the button stays at that offset in
-    // any window tall enough to show it.
-    const SETTINGS_SAVE_Y: f32 = 798.0;
+    // "Save settings" sits at y≈760 in the tall default window, below the fold
+    // of the 760px test window. The content column is top-anchored, so the
+    // button stays at that offset in any window tall enough to show it.
+    const SETTINGS_SAVE_Y: f32 = 760.0;
     // Height the settings page needs before "Save settings" is on screen at
     // all; below this the form has to be scrolled.
     const SETTINGS_FORM_BOTTOM: f32 = 820.0;
