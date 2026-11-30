@@ -5,6 +5,7 @@ use gpui::prelude::*;
 pub const SIDEBAR_BG: u32 = 0x102622;
 pub const SIDEBAR_ROW_IDLE: u32 = 0x142b28;
 pub const SIDEBAR_ROW_HOVER: u32 = 0x1c3a35;
+pub const SIDEBAR_ROW_PRESS: u32 = 0x0d1f1d;
 pub const SIDEBAR_SELECTED: u32 = 0x254b42;
 pub const SIDEBAR_TEXT_IDLE: u32 = 0xb8c9c4;
 pub const SIDEBAR_TEXT: u32 = 0xffffff;
@@ -20,9 +21,11 @@ pub const INK_MUTED: u32 = 0x5b6f69;
 
 pub const PRIMARY: u32 = 0x254b42;
 pub const PRIMARY_HOVER: u32 = 0x1f5d52;
+pub const PRIMARY_PRESS: u32 = 0x143d38;
 
 pub const SECONDARY_BG: u32 = 0xe7e5e4;
 pub const SECONDARY_HOVER: u32 = 0xdedad7;
+pub const SECONDARY_PRESS: u32 = 0xd6d3d1;
 
 pub const INPUT_BG_IDLE: u32 = 0xf7f9f7;
 pub const INPUT_BG: u32 = 0xffffff;
@@ -35,6 +38,7 @@ pub const HOVER_ROW: u32 = 0xf1f5f3;
 
 pub const DANGER_BG: u32 = 0xfce8e6;
 pub const DANGER_TEXT: u32 = 0x8f2d26;
+pub const DANGER_PRESS: u32 = 0xf3c9c5;
 
 pub fn page_title(text: String) -> Div {
     div()
@@ -201,9 +205,10 @@ pub fn nav_accent(selected: bool) -> Div {
 }
 
 pub fn nav_icon(path: &str, selected: bool) -> Div {
-    // File-based SVG: 16px glyph inside fixed 22px box preserves row height
-    // so NAV pitch stays 56px. text_color is required — paint_svg tints via
-    // MonochromeSprite using style.text.color.
+    // File-based SVG: 16px glyph inside fixed 22px width (height auto from
+    // the 16px child) preserves row height so NAV pitch stays 56px.
+    // text_color is required — paint_svg tints via MonochromeSprite using
+    // style.text.color.
     div()
         .w(px(22.))
         .flex()

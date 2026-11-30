@@ -471,6 +471,7 @@ impl Shell {
             value
         };
         let input = ui::input_box(active)
+            .id(("field-input", field as usize))
             .text_color(if has_value || active {
                 rgb(0x203a34)
             } else {
@@ -488,7 +489,12 @@ impl Shell {
             );
         let mut controls = div().flex().gap_2().child(input);
         if has_value {
-            controls = controls.child(ui::chip_clear().child("Clear").on_mouse_down(
+            controls = controls.child(
+                ui::chip_clear()
+                    .id(("field-clear", field as usize))
+                    .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                    .child("Clear")
+                    .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
                     this.field_value_mut(field).clear();
@@ -516,6 +522,8 @@ impl Shell {
     ) -> impl IntoElement {
         let selected = self.page == page;
         ui::nav_row(selected)
+            .id(("nav", page as usize))
+            .active(|style| style.bg(rgb(ui::SIDEBAR_ROW_PRESS)))
             .child(
                 div()
                     .flex()
@@ -565,11 +573,14 @@ impl Shell {
 
     fn action_button(
         &self,
+        id: &'static str,
         page: Page,
         label: &'static str,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         ui::btn_primary()
+            .id(id)
+            .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
             .child(label)
             .on_mouse_down(
                 MouseButton::Left,
@@ -590,6 +601,8 @@ impl Shell {
     ) -> impl IntoElement {
         let selected = self.selected_project_id == Some(id);
         ui::selectable_row(selected)
+            .id(("project-select", id as u64))
+            .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
             .child(label)
             .on_mouse_down(
                 MouseButton::Left,
@@ -1317,10 +1330,20 @@ impl Shell {
         };
         let mut quick_actions = div().flex().gap_3();
         quick_actions = quick_actions
-            .child(self.action_button(Page::Time, "Track time", cx))
-            .child(self.action_button(Page::Clients, "Manage clients", cx))
-            .child(self.action_button(Page::Projects, "Manage projects", cx))
-            .child(self.action_button(Page::Invoices, "View invoices", cx));
+            .child(self.action_button("action-track-time", Page::Time, "Track time", cx))
+            .child(self.action_button(
+                "action-manage-clients",
+                Page::Clients,
+                "Manage clients",
+                cx,
+            ))
+            .child(self.action_button(
+                "action-manage-projects",
+                Page::Projects,
+                "Manage projects",
+                cx,
+            ))
+            .child(self.action_button("action-view-invoices", Page::Invoices, "View invoices", cx));
 
         div()
             .flex()
@@ -1349,7 +1372,12 @@ impl Shell {
                         "Time tracking".to_string()
                     }))
                     .child(timer_summary)
-                    .child(self.action_button(Page::Time, "Open time tracking", cx)),
+                    .child(self.action_button(
+                        "action-open-time",
+                        Page::Time,
+                        "Open time tracking",
+                        cx,
+                    )),
             )
     }
 
@@ -1360,6 +1388,8 @@ impl Shell {
             let selected = self.selected_client_id == Some(id);
             let label = format!("{}{}", if selected { "✓  " } else { "" }, client.name);
             let select_button = ui::selectable_row(selected)
+                .id(("client-select", id as u64))
+                .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
                 .child(label)
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1368,7 +1398,11 @@ impl Shell {
                         cx.notify();
                     }),
                 );
-            let edit_button = ui::btn_secondary().child("Edit").on_mouse_down(
+            let edit_button = ui::btn_secondary()
+                .id(("client-edit", id as u64))
+                .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                .child("Edit")
+                .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     this.begin_edit_client(id);
@@ -1389,6 +1423,8 @@ impl Shell {
             .child(self.text_field("Payment terms (days)", Field::PaymentTerms, cx))
             .child(
                 ui::btn_primary()
+                    .id("client-save")
+                    .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
                     .child(if self.editing_client.is_some() {
                         "Save client changes"
                     } else {
@@ -1405,6 +1441,8 @@ impl Shell {
         if self.editing_client.is_some() {
             client_form = client_form.child(
                 ui::btn_secondary()
+                    .id("client-cancel-edit")
+                    .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
                     .child("Cancel client edit")
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1433,7 +1471,12 @@ impl Shell {
                 .gap_2()
                 .child(self.project_button(id, label, cx));
             if selected {
-                row = row.child(ui::btn_secondary().child("Edit").on_mouse_down(
+                row = row.child(
+                    ui::btn_secondary()
+                        .id(("project-edit", id as u64))
+                        .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                        .child("Edit")
+                        .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
                         this.begin_edit_project(id);
@@ -1450,6 +1493,8 @@ impl Shell {
             let selected = self.selected_client_id == Some(id);
             client_picker = client_picker.child(
                 ui::selectable_row(selected)
+                    .id(("client-pick", id as u64))
+                    .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
                     .child(client.name.clone())
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1485,6 +1530,8 @@ impl Shell {
             .child(self.text_field("Project name *", Field::ProjectName, cx))
             .child(
                 ui::btn_secondary()
+                    .id("project-billing-toggle")
+                    .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
                     .child(billing_label)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1512,6 +1559,8 @@ impl Shell {
         }
         project_form = project_form.child(
             ui::btn_primary()
+                .id("project-save")
+                .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
                 .child(if self.editing_project.is_some() {
                     "Save project changes"
                 } else {
@@ -1528,6 +1577,8 @@ impl Shell {
         if self.editing_project.is_some() {
             project_form = project_form.child(
                 ui::btn_secondary()
+                    .id("project-cancel-edit")
+                    .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
                     .child("Cancel project edit")
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1566,6 +1617,8 @@ impl Shell {
                     if milestone.invoice_id.is_none() && !milestone.is_delivered() {
                         row = row.child(
                             ui::btn_secondary()
+                                .id(("milestone-delivered", id as u64))
+                                .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
                                 .child("Mark delivered")
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -1579,6 +1632,8 @@ impl Shell {
                     if milestone.invoice_id.is_none() {
                         row = row.child(
                             ui::btn_secondary()
+                                .id(("milestone-edit", id as u64))
+                                .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
                                 .child("Edit amount")
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -1609,6 +1664,8 @@ impl Shell {
                     )
                     .child(
                         ui::btn_primary()
+                            .id("milestone-save")
+                            .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
                             .child(save_label)
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -1779,7 +1836,12 @@ impl Shell {
                 .flex_col()
                 .gap_3()
                 .child("Create a project before recording time.")
-                .child(self.action_button(Page::Projects, "Go to projects", cx))
+                .child(self.action_button(
+                    "action-go-projects-time",
+                    Page::Projects,
+                    "Go to projects",
+                    cx,
+                ))
         } else {
             picker
         };
@@ -1841,6 +1903,8 @@ impl Shell {
                 ))
                 .child(
                     ui::btn_primary()
+                        .id("timer-stop")
+                        .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
                         .child("Stop timer")
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1859,6 +1923,8 @@ impl Shell {
                 .child(self.text_field("What are you working on?", Field::TimerDescription, cx))
                 .child(
                     ui::btn_primary()
+                        .id("timer-start")
+                        .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
                         .child("Start timer")
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1886,6 +1952,8 @@ impl Shell {
             .child(self.text_field("End time (HH:MM or HH:MM:SS, UTC)", Field::ManualEnd, cx))
             .child(
                 ui::btn_secondary()
+                    .id("manual-billable-toggle")
+                    .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
                     .child(billable_label)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1897,6 +1965,8 @@ impl Shell {
             )
             .child(
                 ui::btn_primary()
+                    .id("manual-save")
+                    .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
                     .child(if self.editing_entry.is_some() {
                         "Save time entry changes"
                     } else {
@@ -1913,6 +1983,8 @@ impl Shell {
         if self.editing_entry.is_some() {
             manual_form = manual_form.child(
                 ui::btn_secondary()
+                    .id("entry-cancel-edit")
+                    .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
                     .child("Cancel time entry edit")
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2040,7 +2112,12 @@ impl Shell {
                 );
                 if !entry.is_running() && !entry.is_invoiced() {
                     let id = entry.id;
-                    row = row.child(ui::btn_secondary().child("Edit").on_mouse_down(
+                    row = row.child(
+                        ui::btn_secondary()
+                            .id(("entry-edit", id as u64))
+                            .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                            .child("Edit")
+                            .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             this.begin_edit_entry(id);
@@ -2082,7 +2159,12 @@ impl Shell {
                     } else {
                         "No time tracked yet. Start a timer above — daily totals and unbilled amounts appear here. Time is stored in UTC.".to_string()
                     })
-                    .child(self.action_button(Page::Invoices, "Create invoice from unbilled →", cx)),
+                    .child(self.action_button(
+                        "action-create-invoice",
+                        Page::Invoices,
+                        "Create invoice from unbilled →",
+                        cx,
+                    )),
             )
             .child(
                 div()
@@ -2128,9 +2210,13 @@ impl Shell {
                     .child("Invoiced entries are locked. Cancel a draft invoice to release its entries.")
                     .child(
                         div()
+                            .id("time-refresh")
                             .p_2()
                             .rounded_md()
                             .bg(rgb(0xe7eeeb))
+                            .hover(|style| style.bg(rgb(0xffffff)))
+                            .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                            .cursor_pointer()
                             .child("Refresh data")
                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                                 this.refresh();
@@ -2161,6 +2247,8 @@ impl Shell {
             .child(self.text_field("Issue date (YYYY-MM-DD)", Field::InvoiceDate, cx))
             .child(
                 ui::btn_primary()
+                    .id("invoice-create-draft")
+                    .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
                     .child("Create invoice draft")
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2188,12 +2276,22 @@ impl Shell {
             );
             invoice_rows = invoice_rows.child(
                 div()
+                    .id(("invoice-select", id as u64))
                     .p_2()
                     .bg(if selected {
                         rgb(0xd6d3d1)
                     } else {
                         rgb(0xe7e5e4)
                     })
+                    .hover(|style| {
+                        style.bg(if selected {
+                            rgb(0xd6d3d1)
+                        } else {
+                            rgb(0xffffff)
+                        })
+                    })
+                    .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                    .cursor_pointer()
                     .child(label)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2225,6 +2323,8 @@ impl Shell {
             let mut actions = div().flex().flex_col().gap_2();
             actions = actions.child(
                 ui::btn_primary()
+                    .id("invoice-export")
+                    .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
                     .child("Export invoice HTML")
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2238,6 +2338,8 @@ impl Shell {
                 domain::InvoiceStatus::Draft => {
                     actions = actions.child(
                         ui::btn_secondary()
+                            .id("invoice-mark-sent")
+                            .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
                             .child("Assign number & mark sent (does not email)")
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -2251,6 +2353,8 @@ impl Shell {
                         actions = actions
                             .child(
                                 ui::btn_danger()
+                                    .id("invoice-confirm-cancel")
+                                    .active(|style| style.bg(rgb(ui::DANGER_PRESS)))
                                     .child("Confirm cancel draft and release items")
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -2262,6 +2366,8 @@ impl Shell {
                             )
                             .child(
                                 ui::btn_secondary()
+                                    .id("invoice-keep-draft")
+                                    .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
                                     .child("Keep draft")
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -2274,6 +2380,8 @@ impl Shell {
                     } else {
                         actions = actions.child(
                             ui::btn_danger()
+                                .id("invoice-cancel-prompt")
+                                .active(|style| style.bg(rgb(ui::DANGER_PRESS)))
                                 .child("Cancel draft…")
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -2288,6 +2396,8 @@ impl Shell {
                 domain::InvoiceStatus::Sent => {
                     actions = actions.child(
                         ui::btn_secondary()
+                            .id("invoice-mark-paid")
+                            .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
                             .child("Mark paid")
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -2331,7 +2441,12 @@ impl Shell {
                 .flex_col()
                 .gap_3()
                 .child("Create a project before preparing an invoice.")
-                .child(self.action_button(Page::Projects, "Go to projects", cx))
+                .child(self.action_button(
+                    "action-go-projects-invoices",
+                    Page::Projects,
+                    "Go to projects",
+                    cx,
+                ))
         } else {
             project_rows
         };
@@ -2392,9 +2507,13 @@ impl Shell {
                     .child("Currency applies to new projects and invoices. Existing invoices keep their saved currency snapshot.")
                     .child(
                         div()
+                            .id("settings-save")
                             .p_3()
                             .rounded_md()
                             .bg(rgb(0x254b42))
+                            .hover(|style| style.bg(rgb(ui::PRIMARY_HOVER)))
+                            .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
+                            .cursor_pointer()
                             .text_color(rgb(0xffffff))
                             .child("Save settings")
                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
