@@ -556,6 +556,17 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Every milestone across all projects, for the Overview money + per-client
+    /// breakdowns (ready to invoice vs. still in progress).
+    pub fn list_all_milestones(&self) -> Result<Vec<Milestone>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, name, amount_cents, invoice_id, delivered_at
+             FROM milestones ORDER BY project_id, id",
+        )?;
+        let rows = stmt.query_map([], row_to_milestone)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn get_milestone(&self, id: Id) -> Result<Milestone> {
         self.conn
             .query_row(

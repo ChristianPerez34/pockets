@@ -5,9 +5,9 @@ mod ui;
 use std::{collections::BTreeMap, env, fs, path::PathBuf, time::Duration};
 
 use gpui::{
-    App, Application, AssetSource, AsyncWindowContext, Context, FocusHandle, InteractiveElement,
-    KeyDownEvent, MouseButton, Render, SharedString, Window, WindowOptions, div, prelude::*, px,
-    rgb,
+    App, Application, AssetSource, AsyncWindowContext, Context, FocusHandle, FontWeight,
+    InteractiveElement, KeyDownEvent, MouseButton, Render, SharedString, Window, WindowOptions, div,
+    prelude::*, px, rgb, rgba,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +65,7 @@ struct Shell {
     projects: Vec<domain::Project>,
     all_entries: Vec<domain::TimeEntry>,
     milestones: Vec<domain::Milestone>,
+    all_milestones: Vec<domain::Milestone>,
     invoices: Vec<storage::Invoice>,
     invoice_document: Option<storage::InvoiceDocument>,
     running_timer: Option<domain::TimeEntry>,
@@ -203,6 +204,7 @@ impl Shell {
             projects: Vec::new(),
             all_entries: Vec::new(),
             milestones: Vec::new(),
+            all_milestones: Vec::new(),
             invoices: Vec::new(),
             invoice_document: None,
             running_timer: None,
@@ -243,6 +245,7 @@ impl Shell {
             self.projects.clear();
             self.all_entries.clear();
             self.milestones.clear();
+            self.all_milestones.clear();
             self.invoices.clear();
             self.invoice_document = None;
             self.running_timer = None;
@@ -300,9 +303,14 @@ impl Shell {
 
         self.all_entries.clear();
         self.milestones.clear();
+        self.all_milestones.clear();
         match store.list_all_entries() {
             Ok(items) => self.all_entries = items,
             Err(error) => problems.push(format!("time entries: {error}")),
+        }
+        match store.list_all_milestones() {
+            Ok(items) => self.all_milestones = items,
+            Err(error) => problems.push(format!("milestones: {error}")),
         }
         if let Some(project_id) = self.selected_project_id {
             match store.list_milestones(project_id) {
@@ -384,17 +392,40 @@ impl Shell {
         }
     }
 
+    fn navigate_to(&mut self, page: Page) {
+        self.page = page;
+        self.active_field = None;
+        self.confirm_cancel_invoice = false;
+    }
+
     fn handle_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.to_string().to_ascii_lowercase();
+        let shortcut_mod = (event.keystroke.modifiers.platform
+            || event.keystroke.modifiers.control)
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.shift;
+        if shortcut_mod {
+            let target = match key.as_str() {
+                "1" => Some(Page::Overview),
+                "2" => Some(Page::Time),
+                "3" => Some(Page::Clients),
+                "4" => Some(Page::Projects),
+                "5" => Some(Page::Invoices),
+                "6" | "," => Some(Page::Settings),
+                _ => None,
+            };
+            if let Some(page) = target {
+                self.navigate_to(page);
+                cx.notify();
+                return;
+            }
+        }
         let Some(field) = self.active_field else {
             return;
         };
         self.text_cursor = self.text_cursor.min(self.field_value(field).len());
-        let key = event.keystroke.key.to_string().to_ascii_lowercase();
         // Paste with Cmd+V (macOS) or Ctrl+V (other platforms).
-        if key == "v"
-            && (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
-            && !event.keystroke.modifiers.alt
-        {
+        if key == "v" && shortcut_mod {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let pasted: String = text.replace(['\n', '\r'], " ").into();
                 let pasted: String = pasted.chars().filter(|c| !c.is_control()).collect();
@@ -517,13 +548,17 @@ impl Shell {
         &self,
         page: Page,
         icon: &'static str,
-        label: String,
+        label: &'static str,
+        trailing: Option<gpui::Div>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let selected = self.page == page;
-        ui::nav_row(selected)
-            .id(("nav", page as usize))
-            .active(|style| style.bg(rgb(ui::SIDEBAR_ROW_PRESS)))
+        let mut row_content = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
             .child(
                 div()
                     .flex()
@@ -532,13 +567,24 @@ impl Shell {
                     .child(ui::nav_accent(selected))
                     .child(ui::nav_icon(icon, selected))
                     .child(label),
-            )
+            );
+        if let Some(trailing) = trailing {
+            row_content = row_content.child(trailing);
+        }
+        ui::nav_row(selected)
+            .id(("nav", page as usize))
+            .active(move |style| {
+                style.bg(rgb(if selected {
+                    ui::SIDEBAR_SELECTED_PRESS
+                } else {
+                    ui::SIDEBAR_ROW_PRESS
+                }))
+            })
+            .child(row_content)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
-                    this.page = page;
-                    this.active_field = None;
-                    this.confirm_cancel_invoice = false;
+                    this.navigate_to(page);
                     this.focus_root(window);
                     cx.notify();
                 }),
@@ -549,7 +595,7 @@ impl Shell {
         match self.page {
             Page::Overview => (
                 "Dashboard",
-                "A clear view of your clients, work, and billing.",
+                "Your workweek — where the hours went and what they're worth.",
             ),
             Page::Time => ("Time tracking", "Track live work or add time manually."),
             Page::Clients => (
@@ -585,8 +631,7 @@ impl Shell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
-                    this.page = page;
-                    this.active_field = None;
+                    this.navigate_to(page);
                     this.focus_root(window);
                     cx.notify();
                 }),
@@ -1169,6 +1214,20 @@ impl Shell {
         }
     }
 
+    /// Overview row action: quick-create a draft for a project that has
+    /// billable work ready. Syncs the selection like `begin_edit_entry` does so
+    /// `create_invoice` bills the right project.
+    fn create_invoice_for_project(&mut self, project_id: domain::Id) {
+        self.selected_project_id = Some(project_id);
+        self.selected_client_id = self
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .map(|project| project.client_id);
+        self.invoice_issue_date = domain::iso_date_from_unix(storage::now_unix());
+        self.create_invoice();
+    }
+
     fn mark_invoice_sent(&mut self) {
         let Some(id) = self.selected_invoice_id else {
             self.error = Some("Select an invoice first.".to_string());
@@ -1281,104 +1340,723 @@ impl Shell {
     }
 
     fn overview_content(&self, cx: &Context<Self>) -> impl IntoElement {
-        let business = if self.business_name.trim().is_empty() {
-            "Welcome to Pockets".to_string()
-        } else {
-            format!("Welcome back, {}", self.business_name.trim())
-        };
-        let outstanding_cents = self
-            .invoices
-            .iter()
-            .filter(|invoice| invoice.status != domain::InvoiceStatus::Paid)
-            .map(|invoice| invoice.total_cents)
-            .fold(0_i64, i64::saturating_add);
-
-        let metrics = div()
-            .flex()
-            .gap_3()
-            .child(
-                ui::metric_card()
-                    .child(ui::metric_label("Clients"))
-                    .child(ui::metric_value(self.clients.len().to_string()))
-                    .child(ui::card_subtitle("Your client records".to_string())),
-            )
-            .child(
-                ui::metric_card()
-                    .child(ui::metric_label("Projects"))
-                    .child(ui::metric_value(self.projects.len().to_string()))
-                    .child(ui::card_subtitle("Work in progress".to_string())),
-            )
-            .child(
-                ui::metric_card()
-                    .child(ui::metric_label("Outstanding"))
-                    .child(ui::metric_value(format_money(
-                        outstanding_cents,
-                        &self.currency,
-                    )))
-                    .child(ui::card_subtitle("Draft and sent invoices".to_string())),
+        if self.business_name.trim().is_empty() {
+            return div().flex().flex_col().gap_4().child(
+                ui::hero_card()
+                    .child(ui::card_title("Welcome to Pockets".to_string()))
+                    .child("Add your business details to prepare your first invoice.")
+                    .child(self.action_button(
+                        "action-open-settings",
+                        Page::Settings,
+                        "Open settings",
+                        cx,
+                    )),
             );
+        }
 
-        let timer_summary = if let Some(timer) = &self.running_timer {
-            format!(
-                "{} · {} · started {} UTC",
-                self.project_label(timer.project_id),
-                display_description(&timer.description),
-                format_timestamp_utc(timer.start_at)
-            )
-        } else {
-            "No timer is running. Start tracking time against a project.".to_string()
-        };
-        let mut quick_actions = div().flex().gap_3();
-        quick_actions = quick_actions
-            .child(self.action_button("action-track-time", Page::Time, "Track time", cx))
-            .child(self.action_button(
-                "action-manage-clients",
-                Page::Clients,
-                "Manage clients",
-                cx,
-            ))
-            .child(self.action_button(
-                "action-manage-projects",
-                Page::Projects,
-                "Manage projects",
-                cx,
-            ))
-            .child(self.action_button("action-view-invoices", Page::Invoices, "View invoices", cx));
-
+        let week = trailing_week(&self.all_entries, storage::now_unix());
         div()
             .flex()
             .flex_col()
             .gap_4()
-            .child(
-                ui::hero_card()
-                    .child(ui::card_title(business))
-                    .child(if self.business_name.trim().is_empty() {
-                        "Add your business details to prepare your first invoice."
+            .child(self.timer_strip(cx))
+            .child(self.week_chart_card(&week))
+            .child(self.project_rows_card(&week, cx))
+    }
+
+    /// Dark strip pulling the sidebar green into the content area: the live
+    /// clock while tracking, or project chips + input to start one.
+    fn timer_strip(&self, cx: &Context<Self>) -> impl IntoElement {
+        if let Some(timer) = &self.running_timer {
+            let elapsed = running_elapsed(storage::now_unix(), timer.start_at);
+            let color = ui::project_color(timer.project_id);
+            return div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .p_4()
+                .rounded_lg()
+                .bg(rgb(ui::SIDEBAR_BG))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .min_w_0()
+                        .child(ui::nav_live_indicator())
+                        .child(
+                            div()
+                                .text_size(px(24.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(0xffffff))
+                                .child(format_hms(elapsed)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(9.))
+                                                .h(px(9.))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .bg(rgb(color)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(rgb(0xffffff))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .truncate()
+                                                .child(self.project_label(timer.project_id)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(0xaac0b9))
+                                        .truncate()
+                                        .child(format!(
+                                            "{} · started {} UTC",
+                                            display_description(&timer.description),
+                                            format_time_utc(timer.start_at),
+                                        )),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("overview-timer-stop")
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .flex_shrink_0()
+                        .bg(rgb(ui::SIDEBAR_ACCENT))
+                        .text_color(rgb(0x0d211d))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .whitespace_nowrap()
+                        .hover(|s| s.bg(rgb(0x93c7b7)))
+                        .child("Stop timer")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.stop_timer();
+                                cx.notify();
+                            }),
+                        ),
+                );
+        }
+
+        let mut chips = div().flex().flex_wrap().gap_2();
+        for project in &self.projects {
+            let pid = project.id;
+            let selected = self.selected_project_id == Some(pid);
+            chips = chips.child(
+                div()
+                    .id(("overview-proj-chip", pid as u64))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px_2()
+                    .py_1()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .bg(if selected {
+                        rgb(ui::SIDEBAR_SELECTED)
                     } else {
-                        "Your freelance workspace is ready. Pick up where you left off."
-                    }),
-            )
-            .child(metrics)
-            .child(
-                ui::card()
-                    .child(ui::card_title("Quick access".to_string()))
-                    .child(quick_actions),
-            )
-            .child(
-                ui::card()
-                    .child(ui::card_title(if self.running_timer.is_some() {
-                        "Timer in progress".to_string()
+                        rgba(0xffffff14)
+                    })
+                    .text_color(if selected {
+                        rgb(0xffffff)
                     } else {
-                        "Time tracking".to_string()
-                    }))
-                    .child(timer_summary)
-                    .child(self.action_button(
-                        "action-open-time",
-                        Page::Time,
-                        "Open time tracking",
-                        cx,
-                    )),
+                        rgb(ui::SIDEBAR_TEXT_IDLE)
+                    })
+                    .hover(|s| s.bg(rgb(ui::SIDEBAR_ROW_HOVER)).text_color(rgb(0xffffff)))
+                    .child(
+                        div()
+                            .w(px(8.))
+                            .h(px(8.))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(rgb(ui::project_color(pid))),
+                    )
+                    .child(project.name.clone())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            let client_id = this
+                                .projects
+                                .iter()
+                                .find(|project| project.id == pid)
+                                .map(|project| project.client_id);
+                            this.selected_project_id = Some(pid);
+                            this.selected_client_id = client_id;
+                            this.refresh();
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+
+        let value = self.timer_description.clone();
+        let active = self.active_field == Some(Field::TimerDescription);
+        let cursor = clamp_char_boundary(&value, self.text_cursor);
+        let text = if active {
+            format!("{}▏{}", &value[..cursor], &value[cursor..])
+        } else if value.is_empty() {
+            "What are you working on?".to_string()
+        } else {
+            value.clone()
+        };
+        let input = div()
+            .id("overview-timer-desc")
+            .flex_grow()
+            .min_w_0()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .border_1()
+            .border_color(if active {
+                rgb(ui::SIDEBAR_ACCENT)
+            } else {
+                rgba(0xffffff26)
+            })
+            .bg(if active {
+                rgba(0xffffff14)
+            } else {
+                rgba(0xffffff0a)
+            })
+            .text_size(px(13.))
+            .text_color(if !value.is_empty() || active {
+                rgb(0xffffff)
+            } else {
+                rgb(ui::SIDEBAR_SECTION)
+            })
+            .cursor_text()
+            .truncate()
+            .child(text)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.active_field = Some(Field::TimerDescription);
+                    this.text_cursor = this.field_value(Field::TimerDescription).len();
+                    this.focus_root(window);
+                    cx.notify();
+                }),
+            );
+        let start_button = div()
+            .id("overview-timer-start")
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .flex_shrink_0()
+            .bg(rgb(ui::SIDEBAR_ACCENT))
+            .text_color(rgb(0x0d211d))
+            .text_size(px(13.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .hover(|s| s.bg(rgb(0x93c7b7)))
+            .child("Start timer")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.start_timer();
+                    this.focus_root(window);
+                    cx.notify();
+                }),
+            );
+
+        let mut strip = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded_lg()
+            .bg(rgb(ui::SIDEBAR_BG));
+        strip = if self.projects.is_empty() {
+            strip.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(ui::SIDEBAR_SECTION))
+                    .child("Create a project first — the timer bills against one."),
             )
+        } else {
+            strip
+                .child(chips)
+                .child(div().flex().items_center().gap_2().child(input).child(start_button))
+        };
+        strip
+    }
+
+    /// Trailing-7-day stacked bar chart: hours per day keyed by project color,
+    /// with the live timer as a translucent top segment.
+    fn week_chart_card(&self, week: &[WeekDay]) -> impl IntoElement {
+        let max_secs = week
+            .iter()
+            .map(|day| day.total_seconds)
+            .max()
+            .unwrap_or(0)
+            .max(3_600);
+        let week_total: i64 = week.iter().map(|day| day.total_seconds).sum();
+        let non_billable: i64 = week
+            .iter()
+            .flat_map(|day| day.segments.iter())
+            .filter(|seg| seg.project_id.is_none())
+            .map(|seg| seg.seconds)
+            .sum();
+        let billable = (week_total - non_billable).max(0);
+        let now = storage::now_unix();
+        let today_start = now - now.rem_euclid(86_400);
+        let plot_h = 108.0_f32;
+
+        let mut chart = div().flex().gap_1();
+        for day in week {
+            let is_today = day.day_start == today_start;
+            let mut plot = div()
+                .h(px(plot_h))
+                .flex()
+                .flex_col()
+                .justify_end()
+                .items_center()
+                .gap(px(2.));
+            if day.total_seconds > 0 {
+                plot = plot.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(ui::INK_MUTED))
+                        .child(format_duration(day.total_seconds)),
+                );
+                let mut bar = div()
+                    .w(px(28.))
+                    .flex()
+                    .flex_col()
+                    .rounded_sm()
+                    .overflow_hidden();
+                for seg in &day.segments {
+                    let height = (seg.seconds as f32 / max_secs as f32 * plot_h).max(2.);
+                    let base = seg.project_id.map_or(0xc7c5c4, ui::project_color);
+                    // shortcut: gpui has no striped fills, so the live segment is the
+                    // project color at 55% alpha; upgrade if gpui gains pattern paints.
+                    let fill = if seg.live {
+                        rgba((base << 8) | 0x8c)
+                    } else {
+                        rgb(base)
+                    };
+                    bar = bar.child(div().w_full().h(px(height)).bg(fill));
+                }
+                plot = plot.child(bar);
+            } else {
+                plot = plot.child(
+                    div()
+                        .w(px(28.))
+                        .h(px(4.))
+                        .rounded_sm()
+                        .bg(rgb(0xdde5e1)),
+                );
+            }
+            let mut column = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .rounded_md();
+            if is_today {
+                column = column.bg(rgb(ui::HERO_BG));
+            }
+            column = column.child(plot).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .pb_1()
+                    .pt(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(if is_today {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::SEMIBOLD
+                            })
+                            .text_color(rgb(if is_today { ui::INK } else { ui::INK_MUTED }))
+                            .child(weekday_letter(day.day_start)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(ui::INK_MUTED))
+                            .child(domain::iso_date_from_unix(day.day_start)[8..].to_string()),
+                    ),
+            );
+            chart = chart.child(column);
+        }
+
+        let hairline = || div().h(px(1.)).w_full().bg(rgb(0xeef2f0));
+        let chart_with_grid = div()
+            .relative()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(plot_h))
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(hairline())
+                    .child(hairline())
+                    .child(hairline()),
+            )
+            .child(chart);
+
+        let mut per_project: BTreeMap<domain::Id, i64> = BTreeMap::new();
+        for day in week {
+            for seg in &day.segments {
+                if let Some(pid) = seg.project_id {
+                    *per_project.entry(pid).or_insert(0) += seg.seconds;
+                }
+            }
+        }
+        let mut legend_items: Vec<(domain::Id, i64)> = per_project.into_iter().collect();
+        legend_items.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut legend = div().flex().flex_wrap().gap_3();
+        for (pid, seconds) in legend_items {
+            legend = legend.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_size(px(12.))
+                    .child(
+                        div()
+                            .w(px(8.))
+                            .h(px(8.))
+                            .rounded_full()
+                            .bg(rgb(ui::project_color(pid))),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(ui::INK))
+                            .child(self.project_label(pid)),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(ui::INK_MUTED))
+                            .child(format_duration(seconds)),
+                    ),
+            );
+        }
+        if non_billable > 0 {
+            legend = legend.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_size(px(12.))
+                    .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(0xc7c5c4)))
+                    .child(div().text_color(rgb(ui::INK)).child("Non-billable"))
+                    .child(
+                        div()
+                            .text_color(rgb(ui::INK_MUTED))
+                            .child(format_duration(non_billable)),
+                    ),
+            );
+        }
+
+        let mut card = ui::card().child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(ui::card_title("Last 7 days".to_string()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(ui::INK))
+                                .child(format_duration(week_total)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(ui::INK_MUTED))
+                                .child(format!("tracked · {} billable", format_duration(billable))),
+                        ),
+                ),
+        );
+        card = card.child(chart_with_grid);
+        if week_total > 0 {
+            card = card.child(legend);
+        }
+        card
+    }
+
+    /// Project rows sorted by this week's hours: share bar, money-state pill,
+    /// and one row-level action (bill what's ready / advance fixed-price work).
+    fn project_rows_card(&self, week: &[WeekDay], cx: &Context<Self>) -> impl IntoElement {
+        if self.projects.is_empty() {
+            return ui::card()
+                .child(ui::card_title("Where the work went".to_string()))
+                .child("No projects yet — create one to start tracking time against it.")
+                .child(self.action_button(
+                    "action-manage-projects",
+                    Page::Projects,
+                    "Manage projects",
+                    cx,
+                ));
+        }
+
+        let today = domain::iso_date_from_unix(storage::now_unix());
+        let mut rows: Vec<(&domain::Project, ScopeStats, i64)> = self
+            .projects
+            .iter()
+            .map(|project| {
+                let stats = project_overview_stats(
+                    project.id,
+                    &self.all_entries,
+                    &self.projects,
+                    &self.all_milestones,
+                    &self.invoices,
+                );
+                let week_secs = week
+                    .iter()
+                    .flat_map(|day| day.segments.iter())
+                    .filter(|seg| seg.project_id == Some(project.id))
+                    .map(|seg| seg.seconds)
+                    .sum();
+                (project, stats, week_secs)
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            let ready = |stats: &ScopeStats| stats.unbilled_cents.saturating_add(stats.ready_cents);
+            b.2.cmp(&a.2).then_with(|| ready(&b.1).cmp(&ready(&a.1)))
+        });
+        let max_week = rows.iter().map(|row| row.2).max().unwrap_or(0).max(1);
+
+        let mut list = div().flex().flex_col();
+        for (index, (project, stats, week_secs)) in rows.iter().copied().enumerate() {
+            let pid = project.id;
+            let color = ui::project_color(pid);
+            let ready = stats.unbilled_cents.saturating_add(stats.ready_cents);
+            let overdue: i64 = self
+                .invoices
+                .iter()
+                .filter(|invoice| {
+                    invoice.project_id == pid
+                        && domain::is_overdue(invoice.status, &invoice.due_date, &today)
+                })
+                .fold(0_i64, |acc, invoice| acc.saturating_add(invoice.total_cents));
+            let awaiting: i64 = self
+                .invoices
+                .iter()
+                .filter(|invoice| {
+                    invoice.project_id == pid
+                        && invoice.status == domain::InvoiceStatus::Sent
+                        && !domain::is_overdue(invoice.status, &invoice.due_date, &today)
+                })
+                .fold(0_i64, |acc, invoice| acc.saturating_add(invoice.total_cents));
+            let (pill_bg, pill_fg, pill_text): (u32, u32, String) = if overdue > 0 {
+                (
+                    ui::DANGER_BG,
+                    ui::DANGER_TEXT,
+                    format!("{} overdue", format_money(overdue, &self.currency)),
+                )
+            } else if ready > 0 {
+                (
+                    ui::AMBER_BG,
+                    ui::AMBER_FG,
+                    format!("{} ready", format_money(ready, &self.currency)),
+                )
+            } else if awaiting > 0 {
+                (
+                    ui::HERO_BG,
+                    ui::INK,
+                    format!("{} awaiting", format_money(awaiting, &self.currency)),
+                )
+            } else if stats.invoiced_cents > 0 {
+                (
+                    ui::LIVE_BG,
+                    ui::LIVE_FG,
+                    format!("{} invoiced", format_money(stats.invoiced_cents, &self.currency)),
+                )
+            } else {
+                (ui::SECONDARY_BG, ui::INK_MUTED, "No billable work".to_string())
+            };
+            let subline = match project.billing {
+                domain::BillingType::Hourly => format!(
+                    "{} · {} / hour · {} all time",
+                    self.client_label(project.client_id),
+                    format_money(project.hourly_rate_cents, &self.currency),
+                    format_duration(stats.seconds),
+                ),
+                domain::BillingType::FixedPrice => format!(
+                    "{} · fixed price · {} ready · {} in progress",
+                    self.client_label(project.client_id),
+                    stats.ready_n,
+                    stats.progress_n,
+                ),
+            };
+            let fill_w = 120.0 * (week_secs as f32 / max_week as f32);
+
+            let mut action = div().w(px(110.)).flex_shrink_0().flex().justify_end();
+            if ready > 0 {
+                action = action.child(
+                    div()
+                        .id(("overview-create-draft", pid as u64))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(ui::PRIMARY))
+                        .text_color(rgb(0xffffff))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .whitespace_nowrap()
+                        .hover(|s| s.bg(rgb(ui::PRIMARY_HOVER)))
+                        .child("Create draft")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.create_invoice_for_project(pid);
+                                cx.notify();
+                            }),
+                        ),
+                );
+            } else if project.billing == domain::BillingType::FixedPrice && stats.progress_n > 0 {
+                if let Some(milestone) = self
+                    .all_milestones
+                    .iter()
+                    .find(|m| m.project_id == pid && !m.is_delivered() && !m.is_invoiced())
+                {
+                    let msid = milestone.id;
+                    action = action.child(
+                        div()
+                            .id(("overview-deliver-ms", msid as u64))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(ui::SIDEBAR_ACCENT))
+                            .text_color(rgb(0x0d211d))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .hover(|s| s.bg(rgb(0x93c7b7)))
+                            .child("Mark delivered")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.mark_milestone_delivered(msid);
+                                    cx.notify();
+                                }),
+                            ),
+                    );
+                }
+            }
+
+            let mut row = div().flex().items_center().gap_3().py(px(10.));
+            if index > 0 {
+                row = row.border_t_1().border_color(rgb(ui::CARD_BORDER));
+            }
+            row = row
+                .child(
+                    div()
+                        .flex_grow()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .w(px(9.))
+                                        .h(px(9.))
+                                        .rounded_full()
+                                        .flex_shrink_0()
+                                        .bg(rgb(color)),
+                                )
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(ui::INK))
+                                        .truncate()
+                                        .child(project.name.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(ui::INK_MUTED))
+                                .truncate()
+                                .child(subline),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(120.))
+                        .flex_shrink_0()
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(rgb(0xeef2f0))
+                        .child(div().h_full().w(px(fill_w)).rounded_full().bg(rgb(color))),
+                )
+                .child(
+                    div()
+                        .w(px(64.))
+                        .flex_shrink_0()
+                        .text_right()
+                        .text_size(px(13.))
+                        .text_color(rgb(ui::INK))
+                        .child(if week_secs > 0 {
+                            format_duration(week_secs)
+                        } else {
+                            "—".to_string()
+                        }),
+                )
+                .child(
+                    div().w(px(140.)).flex_shrink_0().flex().justify_end().child(
+                        div()
+                            .px_2()
+                            .py(px(3.))
+                            .rounded_md()
+                            .bg(rgb(pill_bg))
+                            .text_color(rgb(pill_fg))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .whitespace_nowrap()
+                            .child(pill_text),
+                    ),
+                )
+                .child(action);
+            list = list.child(row);
+        }
+
+        ui::card()
+            .child(ui::card_title("Where the work went".to_string()))
+            .child(list)
     }
 
     fn clients_projects_content(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -2530,7 +3208,10 @@ impl Render for Shell {
         // Live tick, throttled to 1s (Toggl / ClickUp pattern).
         // Iteration 1 used on_next_frame every frame (~60fps hot loop).
         // Iteration 2 schedules a single 1s background timer per tick.
-        if self.page == Page::Time && self.running_timer.is_some() && !self.tick_scheduled {
+        if matches!(self.page, Page::Time | Page::Overview)
+            && self.running_timer.is_some()
+            && !self.tick_scheduled
+        {
             self.tick_scheduled = true;
             let weak = cx.weak_entity();
             window
@@ -2553,16 +3234,17 @@ impl Render for Shell {
             Page::Settings => content.child(self.settings_content(cx)),
         };
 
-        let draft_count = self
+        let open_invoices_count = self
             .invoices
             .iter()
             .filter(|i| i.status != domain::InvoiceStatus::Paid)
             .count();
-        let invoice_label = if draft_count > 0 {
-            format!("Invoices · {draft_count}")
-        } else {
-            "Invoices".to_string()
-        };
+        let time_trailing = self
+            .running_timer
+            .as_ref()
+            .map(|_| ui::nav_live_indicator());
+        let invoices_trailing = (open_invoices_count > 0)
+            .then(|| ui::nav_badge(open_invoices_count, self.page == Page::Invoices));
         let navigation = div()
             .flex()
             .flex_col()
@@ -2570,41 +3252,48 @@ impl Render for Shell {
             .child(self.navigation_button(
                 Page::Overview,
                 "icons/overview.svg",
-                "Overview".to_string(),
+                "Overview",
+                None,
                 cx,
             ))
             .child(self.navigation_button(
                 Page::Time,
                 "icons/time.svg",
-                "Time tracking".to_string(),
+                "Time tracking",
+                time_trailing,
                 cx,
             ))
             .child(self.navigation_button(
                 Page::Clients,
                 "icons/clients.svg",
-                "Clients".to_string(),
+                "Clients",
+                None,
                 cx,
             ))
             .child(self.navigation_button(
                 Page::Projects,
                 "icons/projects.svg",
-                "Projects".to_string(),
+                "Projects",
+                None,
                 cx,
             ))
             .child(self.navigation_button(
                 Page::Invoices,
                 "icons/invoices.svg",
-                invoice_label.clone(),
+                "Invoices",
+                invoices_trailing,
                 cx,
             ));
 
         let settings_nav = self.navigation_button(
             Page::Settings,
             "icons/settings.svg",
-            "Settings".to_string(),
+            "Settings",
+            None,
             cx,
         );
-        let database_label = if self.store.is_some() {
+        let db_connected = self.store.is_some();
+        let database_label = if db_connected {
             "Local database connected"
         } else {
             "Database unavailable"
@@ -2624,13 +3313,7 @@ impl Render for Shell {
             .child(ui::divider_dark())
             .child(div().flex_grow())
             .child(settings_nav)
-            .child(
-                div()
-                    .p_2()
-                    .text_size(px(12.))
-                    .text_color(rgb(0x8fa9a1))
-                    .child(database_label),
-            );
+            .child(ui::sidebar_status(database_label, db_connected));
 
         let (title, description) = self.page_heading();
         let timer_status = if self.running_timer.is_some() {
@@ -2682,6 +3365,7 @@ impl Render for Shell {
         let main = div()
             .h_full()
             .flex_grow()
+            .min_w_0()
             .p_6()
             .flex()
             .flex_col()
@@ -3007,6 +3691,153 @@ fn row_status_label(entry: &domain::TimeEntry) -> String {
     }
 }
 
+/// One project-color-keyed slice of a day bar in the Overview week chart.
+/// `project_id: None` marks merged non-billable time (one gray slice per day).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WeekSegment {
+    project_id: Option<domain::Id>,
+    seconds: i64,
+    live: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WeekDay {
+    day_start: i64,
+    total_seconds: i64,
+    segments: Vec<WeekSegment>,
+}
+
+fn push_segment(
+    segments: &mut Vec<WeekSegment>,
+    project_id: Option<domain::Id>,
+    seconds: i64,
+    live: bool,
+) {
+    if seconds <= 0 {
+        return;
+    }
+    // Stopped slices merge per project so one project paints one block per day;
+    // the live slice stays separate so it can render translucent on top.
+    if !live
+        && let Some(existing) = segments
+            .iter_mut()
+            .find(|seg| seg.project_id == project_id && !seg.live)
+    {
+        existing.seconds += seconds;
+        return;
+    }
+    segments.push(WeekSegment {
+        project_id,
+        seconds,
+        live,
+    });
+}
+
+/// Trailing 7 UTC days ending today, with entries clipped to day boundaries
+/// and keyed by project for the Overview week chart. The running timer counts
+/// as a live segment clamped at `now`.
+fn trailing_week(entries: &[domain::TimeEntry], now: i64) -> Vec<WeekDay> {
+    let today_start = now - now.rem_euclid(86_400);
+    let first_start = today_start - 6 * 86_400;
+    let mut days: Vec<WeekDay> = (0..7)
+        .map(|i| WeekDay {
+            day_start: first_start + i * 86_400,
+            total_seconds: 0,
+            segments: Vec::new(),
+        })
+        .collect();
+    for entry in entries {
+        let end = entry.end_at.unwrap_or(now.max(entry.start_at));
+        if end <= entry.start_at {
+            continue;
+        }
+        for day in days.iter_mut() {
+            let day_end = day.day_start + 86_400;
+            let seconds = end.min(day_end) - entry.start_at.max(day.day_start);
+            if seconds <= 0 {
+                continue;
+            }
+            day.total_seconds += seconds;
+            let key = if entry.billable {
+                Some(entry.project_id)
+            } else {
+                None
+            };
+            push_segment(&mut day.segments, key, seconds, entry.is_running());
+        }
+    }
+    days
+}
+
+/// Narrow weekday label for the week chart columns (S M T W T F S), UTC.
+/// 1970-01-01 (day 0) was a Thursday, index 4 in Sunday-first order.
+fn weekday_letter(day_start: i64) -> &'static str {
+    const LETTERS: [&str; 7] = ["S", "M", "T", "W", "T", "F", "S"];
+    LETTERS[(day_start.div_euclid(86_400) + 4).rem_euclid(7) as usize]
+}
+
+/// Aggregated Dashboard stats for one client or project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct ScopeStats {
+    seconds: i64,
+    unbilled_cents: i64,
+    ready_cents: i64,
+    ready_n: usize,
+    progress_n: usize,
+    invoiced_cents: i64,
+    outstanding_cents: i64,
+}
+
+fn scope_stats(
+    project_ids: &[domain::Id],
+    entries: &[domain::TimeEntry],
+    projects: &[domain::Project],
+    milestones: &[domain::Milestone],
+    invoices: &[storage::Invoice],
+) -> ScopeStats {
+    let mut stats = ScopeStats::default();
+    for entry in entries.iter().filter(|e| project_ids.contains(&e.project_id)) {
+        if let Some(secs) = entry.duration_seconds() {
+            stats.seconds = stats.seconds.saturating_add(secs);
+        }
+        // ponytail: reuse the Time page row math so Dashboard matches it.
+        if !entry.is_invoiced()
+            && let Some(cents) = row_amount_cents(entry, projects)
+        {
+            stats.unbilled_cents = stats.unbilled_cents.saturating_add(cents);
+        }
+    }
+    for m in milestones
+        .iter()
+        .filter(|m| project_ids.contains(&m.project_id) && !m.is_invoiced())
+    {
+        if m.is_delivered() {
+            stats.ready_n += 1;
+            stats.ready_cents = stats.ready_cents.saturating_add(m.amount_cents);
+        } else {
+            stats.progress_n += 1;
+        }
+    }
+    for invoice in invoices.iter().filter(|i| project_ids.contains(&i.project_id)) {
+        stats.invoiced_cents = stats.invoiced_cents.saturating_add(invoice.total_cents);
+        if invoice.status != domain::InvoiceStatus::Paid {
+            stats.outstanding_cents =
+                stats.outstanding_cents.saturating_add(invoice.total_cents);
+        }
+    }
+    stats
+}
+
+fn project_overview_stats(
+    project_id: domain::Id,
+    entries: &[domain::TimeEntry],
+    projects: &[domain::Project],
+    milestones: &[domain::Milestone],
+    invoices: &[storage::Invoice],
+) -> ScopeStats {
+    scope_stats(&[project_id], entries, projects, milestones, invoices)
+}
+
 fn safe_filename(value: &str) -> String {
     let filename: String = value
         .chars()
@@ -3154,8 +3985,10 @@ fn main() {
                 format!("Database unavailable: {error}"),
             ),
         };
-        cx.open_window(WindowOptions::default(), move |_, cx| {
-            cx.new(move |cx| Shell::new(store, data_dir, db_status, cx))
+        cx.open_window(WindowOptions::default(), move |window, cx| {
+            let entity = cx.new(move |cx| Shell::new(store, data_dir, db_status, cx));
+            entity.read(cx).focus_root(window);
+            entity
         })
         .expect("failed to open window");
         cx.activate(true);
@@ -3914,6 +4747,271 @@ mod shell_tests {
             "EUR 100.00, USD 100.00"
         );
     }
+
+    #[test]
+    fn overview_refresh_loads_all_milestones_across_projects() {
+        let mut app = shell();
+        app.business_name = "Acme Studio".to_string();
+        app.save_settings();
+        app.client_name = "Northwind".to_string();
+        app.save_client();
+        // Hourly project + fixed-price project each with a milestone-capable setup.
+        app.project_name = "Website".to_string();
+        app.project_rate = "100.00".to_string();
+        app.project_billing = domain::BillingType::Hourly;
+        app.create_project();
+        let hourly = app.selected_project_id.expect("hourly project");
+
+        app.project_name = "Redesign".to_string();
+        app.project_billing = domain::BillingType::FixedPrice;
+        app.save_project();
+        let fixed = app.selected_project_id.expect("fixed project");
+        assert_ne!(hourly, fixed);
+
+        let store = app.store.as_ref().expect("store");
+        let ready = store.add_milestone(fixed, "Design", 40_000).unwrap();
+        store.mark_milestone_delivered(ready, 1).unwrap();
+        store.add_milestone(fixed, "Build", 60_000).unwrap();
+        app.refresh();
+
+        // Selected-project list stays scoped, the overview list sees everything.
+        assert_eq!(app.all_milestones.len(), 2);
+        let stats = project_overview_stats(
+            fixed,
+            &app.all_entries,
+            &app.projects,
+            &app.all_milestones,
+            &app.invoices,
+        );
+        assert_eq!((stats.ready_cents, stats.ready_n), (40_000, 1));
+        assert_eq!(stats.progress_n, 1);
+    }
+
+    #[test]
+    fn overview_create_invoice_for_project_bills_that_project() {
+        let mut app = shell();
+        app.business_name = "Acme Studio".to_string();
+        app.save_settings();
+        app.client_name = "Northwind".to_string();
+        app.save_client();
+        app.project_name = "Website".to_string();
+        app.project_rate = "100.00".to_string();
+        app.project_billing = domain::BillingType::Hourly;
+        app.create_project();
+        let first = app.selected_project_id.expect("first project");
+        app.project_name = "Other".to_string();
+        app.save_project();
+        let second = app.selected_project_id.expect("second project");
+        assert_ne!(first, second);
+
+        // Unbilled time on both projects; the row action must bill only its own.
+        let store = app.store.as_ref().expect("store");
+        store.add_manual_entry(first, "a", 1_000, 4_600, true).unwrap();
+        store.add_manual_entry(second, "b", 1_000, 4_600, true).unwrap();
+        app.refresh();
+        // Selection sits on `second` (most recently created) — the row action
+        // for `first` has to retarget the draft, not follow the selection.
+        assert_eq!(app.selected_project_id, Some(second));
+
+        app.create_invoice_for_project(first);
+        assert!(app.error.is_none(), "{}", error_text(&app));
+        let draft = app
+            .invoices
+            .iter()
+            .find(|invoice| invoice.project_id == first)
+            .expect("draft for the row's project");
+        assert_eq!(draft.status, domain::InvoiceStatus::Draft);
+        assert_eq!(draft.total_cents, 10_000);
+        assert!(
+            app.invoices.iter().all(|invoice| invoice.project_id != second),
+            "the other project's unbilled time stays uninvoiced"
+        );
+    }
+}
+
+/// Headless tests for the Overview pure helpers: the trailing-week chart
+/// buckets and the per-project rollups the project rows render.
+#[cfg(test)]
+mod overview_tests {
+    use super::*;
+
+    fn hourly_project(id: domain::Id, client: domain::Id) -> domain::Project {
+        domain::Project {
+            id,
+            client_id: client,
+            name: format!("Project {id}"),
+            billing: domain::BillingType::Hourly,
+            hourly_rate_cents: 10_000,
+            status: domain::ProjectStatus::Active,
+        }
+    }
+
+    fn milestone(
+        id: domain::Id,
+        project: domain::Id,
+        cents: i64,
+        delivered: bool,
+        invoiced: bool,
+    ) -> domain::Milestone {
+        domain::Milestone {
+            id,
+            project_id: project,
+            name: format!("M{id}"),
+            amount_cents: cents,
+            invoice_id: invoiced.then_some(9),
+            delivered_at: delivered.then_some(1),
+        }
+    }
+
+    fn invoice(
+        id: domain::Id,
+        client: domain::Id,
+        project: domain::Id,
+        status: domain::InvoiceStatus,
+        cents: i64,
+        due: &str,
+    ) -> storage::Invoice {
+        storage::Invoice {
+            id,
+            client_id: client,
+            project_id: project,
+            number: Some(format!("INV-{id:04}")),
+            status,
+            issue_date: "2024-03-01".to_string(),
+            due_date: due.to_string(),
+            total_cents: cents,
+            currency: "USD".to_string(),
+        }
+    }
+
+    #[test]
+    fn scope_rollups_match_what_the_project_rows_render() {
+        let projects = vec![hourly_project(1, 1), hourly_project(2, 2)];
+        let entries = vec![
+            domain::TimeEntry {
+                id: 1,
+                project_id: 1,
+                description: "a".into(),
+                start_at: 0,
+                end_at: Some(3_600),
+                billable: true,
+                invoice_id: None,
+                billed_cents: None,
+            },
+            domain::TimeEntry {
+                id: 2,
+                project_id: 2,
+                description: "b".into(),
+                start_at: 0,
+                end_at: Some(7_200),
+                billable: true,
+                invoice_id: None,
+                billed_cents: None,
+            },
+        ];
+        let milestones = vec![milestone(1, 1, 40_000, true, false)];
+        let invoices = vec![invoice(
+            1,
+            1,
+            1,
+            domain::InvoiceStatus::Sent,
+            12_000,
+            "2024-04-01",
+        )];
+
+        let first = project_overview_stats(1, &entries, &projects, &milestones, &invoices);
+        assert_eq!(first.seconds, 3_600);
+        assert_eq!(first.unbilled_cents, 10_000);
+        assert_eq!((first.ready_cents, first.ready_n), (40_000, 1));
+        assert_eq!(first.invoiced_cents, 12_000);
+        assert_eq!(first.outstanding_cents, 12_000);
+
+        let project = project_overview_stats(2, &entries, &projects, &milestones, &invoices);
+        assert_eq!(project.seconds, 7_200);
+        assert_eq!(project.unbilled_cents, 20_000);
+        assert_eq!(project.invoiced_cents, 0);
+    }
+
+    fn entry(
+        id: domain::Id,
+        project: domain::Id,
+        start_at: i64,
+        end_at: Option<i64>,
+        billable: bool,
+    ) -> domain::TimeEntry {
+        domain::TimeEntry {
+            id,
+            project_id: project,
+            description: "e".into(),
+            start_at,
+            end_at,
+            billable,
+            invoice_id: None,
+            billed_cents: None,
+        }
+    }
+
+    fn unix_day(date: &str) -> i64 {
+        domain::iso_date_to_unix_seconds(date).expect("valid test date")
+    }
+
+    #[test]
+    fn trailing_week_clips_entries_to_utc_days() {
+        // Now: Friday 2024-03-15 12:00 UTC. Window: 2024-03-09 .. 2024-03-15.
+        let now = unix_day("2024-03-15") + 12 * 3_600;
+        let entries = vec![
+            // Crosses midnight: 1h lands on the 14th, 1h on the 15th.
+            entry(1, 1, unix_day("2024-03-14") + 23 * 3_600, Some(unix_day("2024-03-15") + 3_600), true),
+            // Outside the window: never counted.
+            entry(2, 1, unix_day("2024-03-01"), Some(unix_day("2024-03-01") + 3_600), true),
+        ];
+        let week = trailing_week(&entries, now);
+        assert_eq!(week.len(), 7);
+        assert_eq!(week[6].day_start, unix_day("2024-03-15"));
+        let thursday = &week[5];
+        let friday = &week[6];
+        assert_eq!(thursday.total_seconds, 3_600);
+        assert_eq!(friday.total_seconds, 3_600);
+        assert_eq!(week.iter().map(|d| d.total_seconds).sum::<i64>(), 7_200);
+    }
+
+    #[test]
+    fn trailing_week_marks_running_timer_live_and_merges_non_billable() {
+        let now = unix_day("2024-03-15") + 12 * 3_600;
+        let entries = vec![
+            // Running since 10:00 → live 2h slice clamped at now.
+            entry(1, 1, unix_day("2024-03-15") + 10 * 3_600, None, true),
+            // Two stopped slices for the same project merge into one segment.
+            entry(2, 1, unix_day("2024-03-15") + 8 * 3_600, Some(unix_day("2024-03-15") + 8 * 3_600 + 1_800), true),
+            entry(3, 1, unix_day("2024-03-15") + 9 * 3_600, Some(unix_day("2024-03-15") + 9 * 3_600 + 1_800), true),
+            // Non-billable time merges across projects into the gray slice.
+            entry(4, 1, unix_day("2024-03-15") + 7 * 3_600, Some(unix_day("2024-03-15") + 7 * 3_600 + 600), false),
+            entry(5, 2, unix_day("2024-03-15") + 7 * 3_600, Some(unix_day("2024-03-15") + 7 * 3_600 + 600), false),
+        ];
+        let week = trailing_week(&entries, now);
+        let today = &week[6];
+        let live: Vec<_> = today.segments.iter().filter(|s| s.live).collect();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].seconds, 2 * 3_600);
+        assert_eq!(live[0].project_id, Some(1));
+        let merged = today
+            .segments
+            .iter()
+            .find(|s| s.project_id == Some(1) && !s.live)
+            .expect("merged stopped slice");
+        assert_eq!(merged.seconds, 3_600);
+        let non_billable: Vec<_> = today.segments.iter().filter(|s| s.project_id.is_none()).collect();
+        assert_eq!(non_billable.len(), 1);
+        assert_eq!(non_billable[0].seconds, 1_200);
+    }
+
+    #[test]
+    fn weekday_letter_matches_known_utc_dates() {
+        // March 2024: the 11th was a Monday, 13th a Wednesday, 16th a Saturday.
+        assert_eq!(weekday_letter(unix_day("2024-03-11")), "M");
+        assert_eq!(weekday_letter(unix_day("2024-03-13")), "W");
+        assert_eq!(weekday_letter(unix_day("2024-03-16")), "S");
+    }
 }
 
 /// Drives the real UI: renders `Shell` into a headless GPUI window and
@@ -3996,7 +5094,7 @@ mod ui_click_tests {
                     window_bounds: bounds.map(gpui::WindowBounds::Windowed),
                     ..Default::default()
                 },
-                |_window, cx| {
+                |window, cx| {
                     let entity = cx.new(|cx| {
                         Shell::new(
                             Some(storage::Store::open_in_memory().expect("store")),
@@ -4005,6 +5103,7 @@ mod ui_click_tests {
                             cx,
                         )
                     });
+                    entity.read(cx).focus_root(window);
                     shell = Some(entity.clone());
                     entity
                 },
@@ -4241,5 +5340,89 @@ mod ui_click_tests {
         visual.simulate_keystrokes("enter");
         visual.run_until_parked();
         assert_eq!(state(&mut visual, &shell).1, None);
+    }
+
+    #[test]
+    fn keyboard_shortcuts_switch_pages_and_release_active_field() {
+        let mut cx = TestAppContext::single();
+        let (shell, mut visual) = open_shell(&mut cx);
+
+        click(&mut visual, FORM_CLICK_X, FIELD_BUSINESS_NAME_Y);
+        assert_eq!(state(&mut visual, &shell).1, Some(Field::BusinessName));
+
+        for (stroke, expected) in [
+            ("cmd-1", Page::Overview),
+            ("cmd-2", Page::Time),
+            ("cmd-3", Page::Clients),
+            ("cmd-4", Page::Projects),
+            ("cmd-5", Page::Invoices),
+            ("cmd-,", Page::Settings),
+            ("ctrl-2", Page::Time),
+            ("cmd-6", Page::Settings),
+        ] {
+            visual.simulate_keystrokes(stroke);
+            visual.run_until_parked();
+            assert_eq!(
+                state(&mut visual, &shell),
+                (expected, None),
+                "shortcut {stroke} should open {expected:?} and clear focus"
+            );
+        }
+    }
+
+    #[test]
+    fn the_nav_rail_keeps_hit_targets_when_timer_and_invoice_badges_are_shown() {
+        let mut cx = TestAppContext::single();
+        let (shell, mut visual) = open_shell(&mut cx);
+
+        visual.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.running_timer = Some(domain::TimeEntry {
+                    id: 1,
+                    project_id: 1,
+                    description: "Running".to_string(),
+                    start_at: 1_700_000_000,
+                    end_at: None,
+                    billable: true,
+                    invoice_id: None,
+                    billed_cents: None,
+                });
+                shell.invoices.push(storage::Invoice {
+                    id: 1,
+                    client_id: 1,
+                    project_id: 1,
+                    number: None,
+                    status: domain::InvoiceStatus::Draft,
+                    issue_date: "2026-11-30".to_string(),
+                    due_date: "2026-12-14".to_string(),
+                    total_cents: 10_000,
+                    currency: "USD".to_string(),
+                });
+                cx.notify();
+            });
+        });
+        visual.run_until_parked();
+
+        for (index, page) in [
+            Page::Overview,
+            Page::Time,
+            Page::Clients,
+            Page::Projects,
+            Page::Invoices,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = NAV_FIRST_CENTER_Y + index as f32 * NAV_ITEM_PITCH;
+            click(&mut visual, NAV_CLICK_X, y);
+            assert_eq!(
+                state(&mut visual, &shell).0,
+                page,
+                "clicking badged nav item {index} at y={y}"
+            );
+        }
+
+        click(&mut visual, NAV_CLICK_X, NAV_SETTINGS_CENTER_Y);
+        assert_eq!(state(&mut visual, &shell).0, Page::Settings);
     }
 }
