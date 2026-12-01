@@ -92,6 +92,7 @@ struct Shell {
     manual_end: String,
     manual_billable: bool,
     editing_entry: Option<domain::Id>,
+    selected_timeline_id: Option<domain::Id>,
     milestone_name: String,
     milestone_amount: String,
     editing_milestone: Option<domain::Id>,
@@ -229,6 +230,7 @@ impl Shell {
             manual_end: "10:00".to_string(),
             manual_billable: true,
             editing_entry: None,
+            selected_timeline_id: None,
             milestone_name: String::new(),
             milestone_amount: "0.00".to_string(),
             editing_milestone: None,
@@ -1156,6 +1158,7 @@ impl Shell {
             self.refresh();
             let end = entry.end_at.unwrap_or(entry.start_at);
             self.editing_entry = Some(id);
+            self.selected_timeline_id = Some(id);
             self.manual_description = entry.description;
             self.manual_date = domain::iso_date_from_unix(entry.start_at);
             self.manual_start = format_edit_time_utc(entry.start_at);
@@ -2539,65 +2542,62 @@ impl Shell {
             }
             None => "For: no project selected".to_string(),
         };
-        let timer_panel = if let Some(timer) = &self.running_timer {
-            // Running state (Toggl 0:01:51 pattern): green live dot + H:MM:SS,
-            // description first-class, client·project·rate below.
-            let elapsed = running_elapsed(now, timer.start_at);
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div().flex().items_center().gap_2().child(
-                        div().w(px(10.)).h(px(10.)).rounded_md().bg(rgb(0x16a34a)),
-                    ).child(format!(
-                        "{} — {}",
-                        format_hms(elapsed),
-                        display_description(&timer.description)
-                    )).child(
-                        div()
-                            .p_2()
-                            .rounded_md()
-                            .bg(rgb(0xdcfce7))
-                            .text_color(rgb(0x166534))
-                            .child("live".to_string()),
-                    ),
-                )
-                .child(format!(
-                    "{} · {} · {}",
-                    self.client_label(
-                        self.projects
-                            .iter()
-                            .find(|p| p.id == timer.project_id)
-                            .map(|p| p.client_id)
-                            .unwrap_or(-1)
-                    ),
+        // Timeline hero (mint panel): the live clock large, billing context
+        // first-class, description + start/stop below. Same control IDs and
+        // behavior as before, restyled around time-as-space.
+        let hero_context = match self.running_timer.as_ref() {
+            Some(timer) => {
+                let client_id = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == timer.project_id)
+                    .map(|p| p.client_id)
+                    .unwrap_or(-1);
+                format!(
+                    "● LIVE · {} · {} ({})",
+                    self.client_label(client_id),
                     self.project_label(timer.project_id),
                     self.project_rate_label(timer.project_id)
-                ))
-                .child(format!(
-                    "Started {} UTC · live",
-                    format_timestamp_utc(timer.start_at),
-                ))
-                .child(
-                    ui::btn_primary()
-                        .id("timer-stop")
-                        .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
-                        .child("Stop timer")
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.stop_timer();
-                                cx.notify();
-                            }),
-                        ),
                 )
+            }
+            None => selected_target.clone(),
+        };
+        let hero_clock = match self.running_timer.as_ref() {
+            Some(timer) => format_hms(running_elapsed(now, timer.start_at)),
+            None => format_hms(summary.today_seconds),
+        };
+        let hero_sub = match self.running_timer.as_ref() {
+            Some(timer) => format!(
+                "tracking — {} · started {} UTC",
+                display_description(&timer.description),
+                format_timestamp_utc(timer.start_at),
+            ),
+            None => format!(
+                "{} today · {} unbilled ({})",
+                format_hms(summary.today_seconds),
+                format_hms(summary.unbilled_seconds),
+                format_money(summary.unbilled_cents, &self.currency),
+            ),
+        };
+        let timer_controls = if self.running_timer.is_some() {
+            div().flex().flex_col().gap_2().child(
+                ui::btn_primary()
+                    .id("timer-stop")
+                    .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
+                    .child("Stop timer")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.stop_timer();
+                            cx.notify();
+                        }),
+                    ),
+            )
         } else {
             div()
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(selected_target)
                 .child(self.text_field("What are you working on?", Field::TimerDescription, cx))
                 .child(
                     ui::btn_primary()
@@ -2613,6 +2613,57 @@ impl Shell {
                         ),
                 )
         };
+        let hero = div()
+            .p_4()
+            .rounded_lg()
+            .bg(rgb(0xe3eee9))
+            .border_1()
+            .border_color(rgb(0xcde0d8))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(ui::INK_MUTED))
+                    .child(hero_context),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(40.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(ui::INK))
+                            .child(hero_clock),
+                    )
+                    .child(if self.running_timer.is_some() {
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(rgb(0xdcfce7))
+                            .text_color(rgb(0x166534))
+                            .child("● live".to_string())
+                    } else {
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(rgb(0xffffff))
+                            .text_color(rgb(0x5b6f69))
+                            .child("○ idle".to_string())
+                    }),
+            )
+            .child(
+                div()
+                    .text_color(rgb(0x5b6f69))
+                    .child(hero_sub),
+            )
+            .child(timer_controls);
 
         let billable_label = if self.manual_billable {
             "Manual entry: billable (click to make non-billable)"
@@ -2679,6 +2730,14 @@ impl Shell {
         let today = domain::iso_date_from_unix(now);
         let yesterday = domain::add_days(&today, -1).unwrap_or_default();
         let groups = group_time_entries_by_day(&self.all_entries);
+        // Timeline scale: bars are proportional to the longest stopped entry.
+        let max_entry_secs = self
+            .all_entries
+            .iter()
+            .filter_map(|entry| entry.duration_seconds())
+            .max()
+            .unwrap_or(0)
+            .max(1);
         let mut history = div().flex().flex_col().gap_3();
         for (day, items) in &groups {
             let (day_total, day_amounts) =
@@ -2788,6 +2847,25 @@ impl Shell {
                         .text_color(rgb(0x5b6f69))
                         .child(format!("{context} · {time_range}")),
                 );
+                // Timeline bar: entry length as space, project-color keyed.
+                if let Some(duration_secs) = entry.duration_seconds() {
+                    let fill_w =
+                        (duration_secs as f32 / max_entry_secs as f32 * 120.).clamp(4., 120.);
+                    row = row.child(
+                        div()
+                            .w(px(120.))
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(rgb(0xeef2f0))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(px(fill_w))
+                                    .rounded_full()
+                                    .bg(rgb(ui::project_color(entry.project_id))),
+                            ),
+                    );
+                }
                 if !entry.is_running() && !entry.is_invoiced() {
                     let id = entry.id;
                     row = row.child(
@@ -2809,97 +2887,220 @@ impl Shell {
         }
         let stopped_count = self.all_entries.iter().filter(|e| !e.is_running()).count();
 
+        // Today strip (Timeline): 06:00–22:00 UTC as 16 hourly cells painted
+        // by project color, live hour translucent. Clicking a cell inspects it.
+        let hour_cells =
+            today_hour_entry_ids(&self.all_entries, self.running_timer.as_ref(), now);
+        let live_id = self.running_timer.as_ref().map(|timer| timer.id);
+        let mut strip = div().flex().gap_1();
+        for (i, cell) in hour_cells.iter().enumerate() {
+            match cell {
+                Some(entry_id) => {
+                    let entry_id = *entry_id;
+                    let project_id = self
+                        .all_entries
+                        .iter()
+                        .find(|entry| entry.id == entry_id)
+                        .map(|entry| entry.project_id)
+                        .or_else(|| {
+                            self.running_timer
+                                .as_ref()
+                                .filter(|timer| timer.id == entry_id)
+                                .map(|timer| timer.project_id)
+                        });
+                    let bg = match project_id {
+                        Some(pid) if Some(entry_id) == live_id => {
+                            rgba((ui::project_color(pid) << 8) | 0x8c)
+                        }
+                        Some(pid) => rgb(ui::project_color(pid)),
+                        None => rgb(0xeef2f0),
+                    };
+                    let mut block = div()
+                        .flex_1()
+                        .h(px(32.))
+                        .rounded_sm()
+                        .bg(bg)
+                        .cursor_pointer()
+                        .id(("timeline-hour", i as u64));
+                    if self.selected_timeline_id == Some(entry_id) {
+                        block = block.border_1().border_color(rgb(ui::INK));
+                    }
+                    strip = strip.child(block.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.selected_timeline_id = Some(entry_id);
+                            cx.notify();
+                        }),
+                    ));
+                }
+                None => {
+                    strip = strip.child(
+                        div()
+                            .flex_1()
+                            .h(px(32.))
+                            .rounded_sm()
+                            .bg(rgb(0xeef2f0)),
+                    );
+                }
+            }
+        }
+        let strip_axis = div()
+            .flex()
+            .justify_between()
+            .text_size(px(11.))
+            .text_color(rgb(ui::INK_MUTED))
+            .child("06:00".to_string())
+            .child("10:00".to_string())
+            .child("14:00".to_string())
+            .child("18:00".to_string())
+            .child("22:00".to_string());
+        let selected_detail = match self.selected_timeline_id {
+            Some(id) => {
+                if let Some(entry) = self.all_entries.iter().find(|entry| entry.id == id) {
+                    let duration = entry
+                        .duration_seconds()
+                        .map(format_hms)
+                        .unwrap_or_else(|| "running".to_string());
+                    let currency = entry_currency(entry, &self.invoices, &self.currency);
+                    let mut line = format!(
+                        "{} · {duration}",
+                        display_description(&entry.description),
+                    );
+                    if let Some(cents) = row_amount_cents(entry, &self.projects) {
+                        line.push_str(&format!(" · {}", format_money(cents, currency)));
+                    }
+                    line.push_str(&format!(" · {}", row_status_label(entry)));
+                    let mut detail = div().flex().flex_col().gap_2().child(line);
+                    if !entry.is_running() && !entry.is_invoiced() {
+                        detail = detail.child(
+                            ui::btn_secondary()
+                                .id(("timeline-edit", id as u64))
+                                .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                                .child("Load into editor")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.begin_edit_entry(id);
+                                        cx.notify();
+                                    }),
+                                ),
+                        );
+                    }
+                    detail
+                } else if let Some(timer) =
+                    self.running_timer.as_ref().filter(|timer| timer.id == id)
+                {
+                    div().flex().flex_col().gap_2().child(format!(
+                        "{} · {} · live",
+                        display_description(&timer.description),
+                        format_hms(running_elapsed(now, timer.start_at)),
+                    ))
+                } else {
+                    div()
+                        .text_color(rgb(ui::INK_MUTED))
+                        .child("That entry is no longer here.".to_string())
+                }
+            }
+            None => div()
+                .text_color(rgb(ui::INK_MUTED))
+                .child("Select an hour block to inspect that entry.".to_string()),
+        };
+        let strip_card = ui::card()
+            .gap_3()
+            .child(ui::card_title("Today as time".to_string()))
+            .child("06:00 → 22:00 UTC · blocks scale with time · select to inspect".to_string())
+            .child(strip)
+            .child(strip_axis)
+            .child(selected_detail);
+
+        let summary_card_element = ui::card()
+            .gap_3()
+            .child("Summary")
+            .child(summary_card)
+            .child(if summary.unbilled_seconds > 0 {
+                format!(
+                    "{} unbilled ({}) — create an invoice to bill it. Billed so far: {} ({}).",
+                    format_hms(summary.unbilled_seconds),
+                    format_money(summary.unbilled_cents, &self.currency),
+                    format_hms(summary.billed_seconds),
+                    billed_money
+                )
+            } else if summary.billed_seconds > 0 {
+                format!(
+                    "Billed so far: {} ({}). Time is stored in UTC.",
+                    format_hms(summary.billed_seconds),
+                    billed_money
+                )
+            } else if stopped_count > 0 {
+                "All tracked time is non-billable or fixed-price, so there is no hourly amount to invoice. Time is stored in UTC.".to_string()
+            } else {
+                "No time tracked yet. Start a timer above — daily totals and unbilled amounts appear here. Time is stored in UTC.".to_string()
+            })
+            .child(self.action_button(
+                "action-create-invoice",
+                Page::Invoices,
+                "Create invoice from unbilled →",
+                cx,
+            ));
+        let project_card = ui::card()
+            .gap_3()
+            .child("Choose a project")
+            .child(project_selection);
+        let manual_card = ui::card()
+            .gap_3()
+            .child(if self.editing_entry.is_some() {
+                "Edit time entry"
+            } else {
+                "Add manual time"
+            })
+            .child(manual_form);
+        let history_card = ui::card()
+            .gap_3()
+            .child(format!("History · {stopped_count}"))
+            .child(if stopped_count == 0 {
+                "No time entries yet. Start the timer or add manual time.".to_string()
+            } else {
+                "Grouped by day across all projects".to_string()
+            })
+            .child(history)
+            .child("Invoiced entries are locked. Cancel a draft invoice to release its entries.")
+            .child(
+                div()
+                    .id("time-refresh")
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(0xe7eeeb))
+                    .hover(|style| style.bg(rgb(0xffffff)))
+                    .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                    .cursor_pointer()
+                    .child("Refresh data")
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.refresh();
+                        cx.notify();
+                    })),
+            );
+
         div()
             .flex()
             .flex_col()
             .gap_4()
-            .child(
-                ui::card()
-                    .gap_3()
-                    .child("Summary")
-                    .child(summary_card)
-                    .child(if summary.unbilled_seconds > 0 {
-                        format!(
-                            "{} unbilled ({}) — create an invoice to bill it. Billed so far: {} ({}).",
-                            format_hms(summary.unbilled_seconds),
-                            format_money(summary.unbilled_cents, &self.currency),
-                            format_hms(summary.billed_seconds),
-                            billed_money
-                        )
-                    } else if summary.billed_seconds > 0 {
-                        format!(
-                            "Billed so far: {} ({}). Time is stored in UTC.",
-                            format_hms(summary.billed_seconds),
-                            billed_money
-                        )
-                    } else if stopped_count > 0 {
-                        "All tracked time is non-billable or fixed-price, so there is no hourly amount to invoice. Time is stored in UTC.".to_string()
-                    } else {
-                        "No time tracked yet. Start a timer above — daily totals and unbilled amounts appear here. Time is stored in UTC.".to_string()
-                    })
-                    .child(self.action_button(
-                        "action-create-invoice",
-                        Page::Invoices,
-                        "Create invoice from unbilled →",
-                        cx,
-                    )),
-            )
+            .child(hero)
+            .child(strip_card)
+            .child(summary_card_element)
             .child(
                 div()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgb(0xe3eee9))
                     .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(if self.running_timer.is_some() {
-                        "Running timer"
-                    } else {
-                        "Start a timer"
-                    })
-                    .child(timer_panel),
-            )
-            .child(
-                ui::card()
-                    .gap_3()
-                    .child("Choose a project")
-                    .child(project_selection),
-            )
-            .child(
-                ui::card()
-                    .gap_3()
-                    .child(if self.editing_entry.is_some() {
-                        "Edit time entry"
-                    } else {
-                        "Add manual time"
-                    })
-                    .child(manual_form),
-            )
-            .child(
-                ui::card()
-                    .gap_3()
-                    .child(format!("History · {stopped_count}"))
-                    .child(if stopped_count == 0 {
-                        "No time entries yet. Start the timer or add manual time.".to_string()
-                    } else {
-                        "Grouped by day across all projects".to_string()
-                    })
-                    .child(history)
-                    .child("Invoiced entries are locked. Cancel a draft invoice to release its entries.")
+                    .gap_4()
+                    .child(div().flex_1().min_w_0().child(history_card))
                     .child(
                         div()
-                            .id("time-refresh")
-                            .p_2()
-                            .rounded_md()
-                            .bg(rgb(0xe7eeeb))
-                            .hover(|style| style.bg(rgb(0xffffff)))
-                            .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
-                            .cursor_pointer()
-                            .child("Refresh data")
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                this.refresh();
-                                cx.notify();
-                            })),
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(manual_card)
+                            .child(project_card),
                     ),
             )
     }
@@ -3691,6 +3892,42 @@ fn row_status_label(entry: &domain::TimeEntry) -> String {
     }
 }
 
+/// Timeline day strip: 06:00–22:00 UTC in 16 hourly cells. Each cell holds the
+/// id of the entry with the most overlap in that hour (running timer included),
+/// so the strip paints time as space and a click resolves to one entry.
+const TIMELINE_START_HOUR: i64 = 6;
+const TIMELINE_CELL_HOURS: usize = 16;
+
+fn today_hour_entry_ids(
+    entries: &[domain::TimeEntry],
+    running: Option<&domain::TimeEntry>,
+    now: i64,
+) -> Vec<Option<domain::Id>> {
+    let day_start = now - now.rem_euclid(86_400);
+    let mut cells: Vec<Option<domain::Id>> = vec![None; TIMELINE_CELL_HOURS];
+    let mut best = vec![0_i64; TIMELINE_CELL_HOURS];
+    let mut consider = |id: domain::Id, start: i64, end: i64| {
+        let end = end.max(start);
+        for (i, cell) in cells.iter_mut().enumerate() {
+            let hour_start = day_start + (TIMELINE_START_HOUR + i as i64) * 3_600;
+            let overlap = (end.min(hour_start + 3_600) - start.max(hour_start)).max(0);
+            if overlap > best[i] {
+                best[i] = overlap;
+                *cell = Some(id);
+            }
+        }
+    };
+    for entry in entries {
+        if let Some(end) = entry.end_at {
+            consider(entry.id, entry.start_at, end);
+        }
+    }
+    if let Some(timer) = running {
+        consider(timer.id, timer.start_at, now.max(timer.start_at));
+    }
+    cells
+}
+
 /// One project-color-keyed slice of a day bar in the Overview week chart.
 /// `project_id: None` marks merged non-billable time (one gray slice per day).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4279,6 +4516,28 @@ mod time_ui_tests {
             format_entry_time_range(midnight - 3_600, Some(midnight + 3_600)),
             "23:00–01:00 (2024-03-05)"
         );
+    }
+
+    #[test]
+    fn timeline_strip_picks_entry_with_most_overlap_per_hour() {
+        let midnight = domain::iso_date_to_unix_seconds("2024-03-05").unwrap();
+        let hour = |h: i64| midnight + h * 3_600;
+        let morning = stopped_entry(1, 1, hour(7), 3_600, true, None);
+        let split = stopped_entry(2, 1, hour(9) + 1_800, 3_600, true, None);
+        let cells = today_hour_entry_ids(&[morning, split], None, hour(23));
+        assert_eq!(cells.len(), TIMELINE_CELL_HOURS);
+        // Cell i covers 06:00 + i. The 09:30–10:30 entry wins both hours it touches.
+        assert_eq!(cells[1], Some(1));
+        assert_eq!(cells[3], Some(2));
+        assert_eq!(cells[4], Some(2));
+        assert_eq!(cells[0], None);
+        assert_eq!(cells[5], None);
+
+        // The running timer paints its current hour.
+        let timer = running_entry(9, 1, hour(21));
+        let live = today_hour_entry_ids(&[], Some(&timer), hour(21) + 600);
+        assert_eq!(live[15], Some(9));
+        assert_eq!(live[0], None);
     }
 }
 
