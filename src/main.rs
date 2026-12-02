@@ -2,8 +2,14 @@ mod domain;
 mod storage;
 mod ui;
 
-use std::{collections::BTreeMap, env, fs, path::PathBuf, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    path::PathBuf,
+    time::Duration,
+};
 
+use chrono::TimeZone;
 use gpui::{
     App, Application, AssetSource, AsyncWindowContext, Context, FocusHandle, FontWeight,
     InteractiveElement, KeyDownEvent, MouseButton, Render, SharedString, Window, WindowOptions, div,
@@ -98,6 +104,8 @@ struct Shell {
     editing_milestone: Option<domain::Id>,
     invoice_issue_date: String,
     confirm_cancel_invoice: bool,
+    time_month_filter: Option<String>,
+    invoice_month_filter: Option<String>,
 }
 
 fn clamp_char_boundary(value: &str, cursor: usize) -> usize {
@@ -170,7 +178,7 @@ impl Shell {
         db_status: String,
         focus_handle: Option<FocusHandle>,
     ) -> Self {
-        let today = domain::iso_date_from_unix(storage::now_unix());
+        let today = domain::local_date_from_unix(storage::now_unix());
         let setting = |key: &str, default: &str| {
             store
                 .as_ref()
@@ -236,6 +244,8 @@ impl Shell {
             editing_milestone: None,
             invoice_issue_date: today,
             confirm_cancel_invoice: false,
+            time_month_filter: None,
+            invoice_month_filter: None,
         };
         shell.refresh();
         shell
@@ -398,6 +408,11 @@ impl Shell {
         self.page = page;
         self.active_field = None;
         self.confirm_cancel_invoice = false;
+    }
+
+    fn navigate_to_invoices_for_month(&mut self, month: Option<String>) {
+        self.invoice_month_filter = month;
+        self.navigate_to(Page::Invoices);
     }
 
     fn handle_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -1155,14 +1170,14 @@ impl Shell {
     }
 
     fn save_manual_entry(&mut self) {
-        let start = match parse_utc_datetime(&self.manual_date, &self.manual_start) {
+        let start = match parse_local_datetime(&self.manual_date, &self.manual_start) {
             Ok(timestamp) => timestamp,
             Err(error) => {
                 self.error = Some(error);
                 return;
             }
         };
-        let end = match parse_utc_datetime(&self.manual_end_date, &self.manual_end) {
+        let end = match parse_local_datetime(&self.manual_end_date, &self.manual_end) {
             Ok(timestamp) => timestamp,
             Err(error) => {
                 self.error = Some(error);
@@ -1225,10 +1240,10 @@ impl Shell {
             self.editing_entry = Some(id);
             self.selected_timeline_id = Some(id);
             self.manual_description = entry.description;
-            self.manual_date = domain::iso_date_from_unix(entry.start_at);
-            self.manual_start = format_edit_time_utc(entry.start_at);
-            self.manual_end_date = domain::iso_date_from_unix(end);
-            self.manual_end = format_edit_time_utc(end);
+            self.manual_date = domain::local_date_from_unix(entry.start_at);
+            self.manual_start = format_edit_time_local(entry.start_at);
+            self.manual_end_date = domain::local_date_from_unix(end);
+            self.manual_end = format_edit_time_local(end);
             self.manual_billable = entry.billable;
             self.active_field = None;
             self.error = None;
@@ -1238,7 +1253,7 @@ impl Shell {
     fn cancel_entry_edit(&mut self) {
         self.editing_entry = None;
         self.manual_description.clear();
-        let today = domain::iso_date_from_unix(storage::now_unix());
+        let today = domain::local_date_from_unix(storage::now_unix());
         self.manual_date = today.clone();
         self.manual_start = "09:00".to_string();
         self.manual_end_date = today;
@@ -1249,6 +1264,10 @@ impl Shell {
     }
 
     fn create_invoice(&mut self) {
+        self.create_invoice_with_month(self.invoice_month_filter.clone());
+    }
+
+    fn create_invoice_with_month(&mut self, month: Option<String>) {
         if self.business_name.trim().is_empty() {
             self.page = Page::Settings;
             self.error =
@@ -1264,7 +1283,11 @@ impl Shell {
             return;
         };
         let result = match self.store.as_mut() {
-            Some(store) => store.create_invoice(project_id, &self.invoice_issue_date),
+            Some(store) => store.create_invoice_for_month(
+                project_id,
+                &self.invoice_issue_date,
+                month.as_deref(),
+            ),
             None => {
                 self.error = Some(self.db_status.clone());
                 return;
@@ -1276,7 +1299,13 @@ impl Shell {
                 self.refresh();
                 self.selected_invoice_id = Some(id);
                 self.error = None;
-                self.status = Some("Draft created. Its billable items are reserved until the draft is sent or cancelled.".to_string());
+                self.status = Some(match month.as_deref() {
+                    Some(m) => format!(
+                        "Draft created for {}. Its billable items are reserved until the draft is sent or cancelled.",
+                        domain::format_month_label(m, false)
+                    ),
+                    None => "Draft created. Its billable items are reserved until the draft is sent or cancelled.".to_string(),
+                });
             }
             Err(error) => self.error = Some(error.to_string()),
         }
@@ -1284,7 +1313,7 @@ impl Shell {
 
     /// Overview row action: quick-create a draft for a project that has
     /// billable work ready. Syncs the selection like `begin_edit_entry` does so
-    /// `create_invoice` bills the right project.
+    /// `create_invoice_with_month` bills the right project across all unbilled work.
     fn create_invoice_for_project(&mut self, project_id: domain::Id) {
         self.selected_project_id = Some(project_id);
         self.selected_client_id = self
@@ -1292,8 +1321,8 @@ impl Shell {
             .iter()
             .find(|project| project.id == project_id)
             .map(|project| project.client_id);
-        self.invoice_issue_date = domain::iso_date_from_unix(storage::now_unix());
-        self.create_invoice();
+        self.invoice_issue_date = domain::local_date_from_unix(storage::now_unix());
+        self.create_invoice_with_month(None);
     }
 
     fn mark_invoice_sent(&mut self) {
@@ -1395,7 +1424,10 @@ impl Shell {
             .unwrap_or_else(|| format!("draft-{}", document.invoice.id));
         let filename = safe_filename(&filename_source);
         let path = directory.join(format!("{filename}.html"));
-        match fs::write(&path, invoice_html(&document)) {
+        match fs::write(
+            &path,
+            invoice_html(&document, &self.all_entries, &self.all_milestones),
+        ) {
             Ok(()) => {
                 self.error = None;
                 self.status = Some(format!(
@@ -1493,9 +1525,9 @@ impl Shell {
                                         .text_color(rgb(0xaac0b9))
                                         .truncate()
                                         .child(format!(
-                                            "{} · started {} UTC",
+                                            "{} · started {}",
                                             display_description(&timer.description),
-                                            format_time_utc(timer.start_at),
+                                            format_time_local(timer.start_at),
                                         )),
                                 ),
                         ),
@@ -1686,7 +1718,7 @@ impl Shell {
             .sum();
         let billable = (week_total - non_billable).max(0);
         let now = storage::now_unix();
-        let today_start = now - now.rem_euclid(86_400);
+        let today_start = domain::local_day_start_unix(now);
         let plot_h = 108.0_f32;
 
         let mut chart = div().flex().gap_1();
@@ -1766,7 +1798,7 @@ impl Shell {
                         div()
                             .text_size(px(11.))
                             .text_color(rgb(ui::INK_MUTED))
-                            .child(domain::iso_date_from_unix(day.day_start)[8..].to_string()),
+                            .child(domain::local_date_from_unix(day.day_start)[8..].to_string()),
                     ),
             );
             chart = chart.child(column);
@@ -1892,7 +1924,7 @@ impl Shell {
                 ));
         }
 
-        let today = domain::iso_date_from_unix(storage::now_unix());
+        let today = domain::local_date_from_unix(storage::now_unix());
         let mut rows: Vec<(&domain::Project, ScopeStats, i64)> = self
             .projects
             .iter()
@@ -2556,15 +2588,15 @@ impl Shell {
                 "TODAY",
                 format_hms(summary.today_seconds),
                 if self.running_timer.is_some() {
-                    "Incl. active timer (UTC)".to_string()
+                    "Incl. active timer".to_string()
                 } else {
-                    "UTC calendar day".to_string()
+                    "Local calendar day".to_string()
                 },
             ))
             .child(stat_tile(
                 "THIS WEEK",
                 format_hms(summary.week_seconds),
-                "Last 7 UTC days".to_string(),
+                "Last 7 days".to_string(),
             ))
             .child(stat_tile(
                 "UNBILLED",
@@ -2725,9 +2757,9 @@ impl Shell {
                     "current session".to_string()
                 };
                 let mut sub = format!(
-                    "Working on: {} · started {} UTC",
+                    "Working on: {} · started {}",
                     display_description(&timer.description),
-                    format_timestamp_utc(timer.start_at),
+                    format_timestamp_local(timer.start_at),
                 );
                 if prior > 0 {
                     sub.push_str(&format!(" · +{} logged earlier", format_hms(prior)));
@@ -2736,7 +2768,7 @@ impl Shell {
             }
             None => (
                 format_hms(summary.today_seconds),
-                "logged today (UTC)".to_string(),
+                "logged today".to_string(),
                 format!(
                     "{} unbilled ({}) · {} this week",
                     format_hms(summary.unbilled_seconds),
@@ -3153,7 +3185,7 @@ impl Shell {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(self.text_field("Start date (UTC)", Field::ManualDate, cx)),
+                            .child(self.text_field("Start date", Field::ManualDate, cx)),
                     )
                     .child(
                         div()
@@ -3170,7 +3202,7 @@ impl Shell {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(self.text_field("End date (UTC)", Field::ManualEndDate, cx)),
+                            .child(self.text_field("End date", Field::ManualEndDate, cx)),
                     )
                     .child(
                         div()
@@ -3192,11 +3224,23 @@ impl Shell {
             );
         let mut pending_form = Some(manual_form);
 
-        // Day-grouped history across all projects (Toggl/Remote pattern).
+        // Month- and day-grouped history across all projects (Toggl/Remote pattern).
         // The running timer lives in the hero above, so it is excluded here.
-        let today = domain::iso_date_from_unix(now);
+        let today = domain::local_date_from_unix(now);
         let yesterday = domain::add_days(&today, -1).unwrap_or_default();
-        let groups = group_time_entries_by_day(&self.all_entries);
+        let month_summaries = summarize_months(
+            &self.all_entries,
+            &self.projects,
+            &self.invoices,
+            &self.currency,
+        );
+        let month_groups = group_time_entries_by_month(
+            &self.all_entries,
+            &self.projects,
+            &self.invoices,
+            &self.currency,
+            self.time_month_filter.as_deref(),
+        );
         // Timeline scale: bars are proportional to the longest stopped entry.
         let max_entry_secs = self
             .all_entries
@@ -3205,256 +3249,404 @@ impl Shell {
             .max()
             .unwrap_or(0)
             .max(1);
+        let visible_stopped_count: usize = month_groups
+            .iter()
+            .map(|group| group.summary.task_count)
+            .sum();
         let mut history = div().flex().flex_col().gap_4();
-        for (day, items) in &groups {
-            let (day_total, day_amounts) =
-                day_totals(items, &self.projects, &self.invoices, &self.currency);
-            let day_label = day_label_for(day, &today, &yesterday);
-            let mut totals = div()
+        for month_group in &month_groups {
+            let summary = &month_group.summary;
+            let month_key = summary.month.clone();
+            let month_label = domain::format_month_label(&month_key, false);
+            let short_month = domain::format_month_label(&month_key, true);
+            let mut meta_parts = vec![format!(
+                "{} {}",
+                summary.task_count,
+                if summary.task_count == 1 { "task" } else { "tasks" }
+            )];
+            if summary.unbilled_count > 0 {
+                meta_parts.push(format!("{} unbilled", summary.unbilled_count));
+            }
+            if summary.invoiced_count > 0 {
+                meta_parts.push(format!("{} invoiced", summary.invoiced_count));
+            }
+
+            let mut month_right = div()
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .gap_2()
-                .child(ui::pill(0xe7eeeb, ui::INK).child(format_hms(day_total)));
-            for (currency, cents) in day_amounts {
-                if cents > 0 {
-                    totals = totals
-                        .child(ui::pill(ui::PRIMARY, 0xffffff).child(format_money(cents, &currency)));
+                .child(
+                    ui::pill(ui::CARD_BG, ui::INK)
+                        .border_1()
+                        .border_color(rgb(0xcde0d8))
+                        .child(format_hms(summary.total_seconds)),
+                );
+            if summary.unbilled_cents > 0 {
+                month_right = month_right.child(
+                    ui::pill(ui::AMBER_BG, ui::AMBER_FG).child(format!(
+                        "Unbilled {}",
+                        format_money(summary.unbilled_cents, &self.currency)
+                    )),
+                );
+            }
+            for (currency, cents) in &summary.billed_amounts {
+                if *cents > 0 {
+                    month_right = month_right.child(
+                        ui::pill(ui::LIVE_BG, ui::LIVE_FG)
+                            .child(format!("Billed {}", format_money(*cents, currency))),
+                    );
                 }
             }
-            let header = div()
+            if summary.unbilled_count > 0 {
+                let target_month = month_key.clone();
+                month_right = month_right.child(
+                    ui::btn_primary_compact()
+                        .id(("time-invoice-month", month_element_id(&month_key)))
+                        .debug_selector(move || format!("time-invoice-month-{month_key}"))
+                        .py_1()
+                        .px_2()
+                        .text_size(px(12.))
+                        .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
+                        .child(format!("Invoice {short_month} →"))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.navigate_to_invoices_for_month(Some(target_month.clone()));
+                                this.focus_root(window);
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+
+            let header_key = summary.month.clone();
+            let month_banner = div()
+                .debug_selector(move || format!("time-month-header-{header_key}"))
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(rgb(ui::HERO_BG))
+                .border_1()
+                .border_color(rgb(0xcde0d8))
                 .flex()
-                .justify_between()
+                .flex_wrap()
                 .items_center()
+                .justify_between()
                 .gap_2()
                 .child(
                     div()
-                        .flex_shrink_0()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(ui::INK))
-                        .child(day_label),
+                        .flex()
+                        .items_baseline()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(ui::INK))
+                                .child(month_label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(ui::INK_MUTED))
+                                .child(meta_parts.join(" · ")),
+                        ),
                 )
-                .child(totals);
-            let mut rows = div().flex().flex_col();
-            for (index, entry) in items.iter().enumerate() {
-                let id = entry.id;
-                let duration_secs = entry.duration_seconds().unwrap_or(0);
-                let duration = entry
-                    .duration_seconds()
-                    .map(format_hms)
-                    .unwrap_or_else(|| "running".to_string());
-                let time_range = format_entry_time_range(entry.start_at, entry.end_at);
-                let currency = entry_currency(entry, &self.invoices, &self.currency);
-                let amount_pill: Option<String> = row_amount_cents(entry, &self.projects)
-                    .map(|cents| format_money(cents, currency));
-                let status_label = row_status_label(entry);
-                let (status_bg, status_fg) = if entry.is_invoiced() {
-                    (ui::LIVE_BG, ui::LIVE_FG)
-                } else if entry.billable {
-                    (ui::AMBER_BG, ui::AMBER_FG)
-                } else {
-                    (ui::SECONDARY_BG, 0x57534e)
-                };
-                let project = self.projects.iter().find(|p| p.id == entry.project_id);
-                let context = match project {
-                    Some(project) => format!(
-                        "{} · {}",
-                        self.client_label(project.client_id),
-                        project.name
-                    ),
-                    None => format!("Project {}", entry.project_id),
-                };
-                let is_editing = self.editing_entry == Some(id);
-                let is_running_match = task_matches_running(entry, self.running_timer.as_ref());
+                .child(month_right);
 
-                let left = div()
-                    .flex_grow()
-                    .min_w_0()
+            let mut month_section = div().flex().flex_col().gap_3().child(month_banner);
+            for (day, items) in &month_group.days {
+                let (day_total, day_amounts) =
+                    day_totals(items, &self.projects, &self.invoices, &self.currency);
+                let day_label = day_label_for(day, &today, &yesterday);
+                let mut totals = div()
                     .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(ui::project_dot(entry.project_id, 9.))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(ui::INK))
-                                    .truncate()
-                                    .child(display_description(&entry.description).to_string()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(ui::pill(status_bg, status_fg).child(status_label))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(ui::INK_MUTED))
-                                    .child(format!("{time_range} UTC")),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(ui::INK_MUTED))
-                                    .truncate()
-                                    .child(format!("· {context}")),
-                            ),
-                    );
-
-                let fill_w =
-                    (duration_secs as f32 / max_entry_secs as f32 * 72.).clamp(4., 72.);
-                let mut actions = div()
-                    .w(px(148.))
-                    .flex_shrink_0()
-                    .flex()
+                    .flex_wrap()
                     .items_center()
-                    .justify_end()
-                    .gap_2();
-                if !entry.is_running() && !entry.is_invoiced() {
-                    actions = actions.child(
-                        ui::btn_secondary_compact()
-                            .id(("entry-edit", id as u64))
-                            .debug_selector(move || format!("time-entry-edit-{id}"))
-                            .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
-                            .child(if is_editing { "Editing" } else { "Edit" })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.begin_edit_entry(id);
-                                    cx.notify();
-                                }),
-                            ),
-                    );
+                    .gap_2()
+                    .child(ui::pill(0xe7eeeb, ui::INK).child(format_hms(day_total)));
+                for (currency, cents) in day_amounts {
+                    if cents > 0 {
+                        totals = totals.child(
+                            ui::pill(ui::PRIMARY, 0xffffff).child(format_money(cents, &currency)),
+                        );
+                    }
                 }
-                if is_running_match {
-                    actions = actions.child(
-                        ui::pill(ui::LIVE_BG, ui::LIVE_FG).child("● Running".to_string()),
-                    );
-                } else {
-                    actions = actions.child(
-                        ui::btn_continue()
-                            .id(("entry-continue", id as u64))
-                            .debug_selector(move || format!("time-entry-continue-{id}"))
-                            .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
-                            .child("▶ Continue")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.continue_from_entry(id);
-                                    cx.notify();
-                                }),
-                            ),
-                    );
-                }
-
-                let right = div()
-                    .flex_shrink_0()
+                let header = div()
                     .flex()
+                    .justify_between()
                     .items_center()
-                    .gap_3()
+                    .gap_2()
                     .child(
                         div()
-                            .w(px(72.))
-                            .h(px(6.))
-                            .rounded_full()
                             .flex_shrink_0()
-                            .bg(rgb(0xeef2f0))
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(px(fill_w))
-                                    .rounded_full()
-                                    .bg(rgb(ui::project_color(entry.project_id))),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(58.))
-                            .flex_shrink_0()
-                            .text_right()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(ui::INK))
-                            .child(duration),
+                            .child(day_label),
                     )
-                    .child(div().w(px(86.)).flex_shrink_0().flex().justify_end().child(
-                        match amount_pill {
-                            Some(money) => ui::pill(ui::PRIMARY, 0xffffff).child(money),
-                            None => div()
-                                .text_size(px(12.))
-                                .text_color(rgb(ui::INK_MUTED))
-                                .child("—".to_string()),
-                        },
-                    ))
-                    .child(actions);
+                    .child(totals);
+                let mut rows = div().flex().flex_col();
+                for (index, entry) in items.iter().enumerate() {
+                    let id = entry.id;
+                    let duration_secs = entry.duration_seconds().unwrap_or(0);
+                    let duration = entry
+                        .duration_seconds()
+                        .map(format_hms)
+                        .unwrap_or_else(|| "running".to_string());
+                    let time_range = format_entry_time_range(entry.start_at, entry.end_at);
+                    let currency = entry_currency(entry, &self.invoices, &self.currency);
+                    let amount_pill: Option<String> = row_amount_cents(entry, &self.projects)
+                        .map(|cents| format_money(cents, currency));
+                    let status_label = row_status_label(entry);
+                    let (status_bg, status_fg) = if entry.is_invoiced() {
+                        (ui::LIVE_BG, ui::LIVE_FG)
+                    } else if entry.billable {
+                        (ui::AMBER_BG, ui::AMBER_FG)
+                    } else {
+                        (ui::SECONDARY_BG, 0x57534e)
+                    };
+                    let project = self.projects.iter().find(|p| p.id == entry.project_id);
+                    let context = match project {
+                        Some(project) => format!(
+                            "{} · {}",
+                            self.client_label(project.client_id),
+                            project.name
+                        ),
+                        None => format!("Project {}", entry.project_id),
+                    };
+                    let is_editing = self.editing_entry == Some(id);
+                    let is_running_match = task_matches_running(entry, self.running_timer.as_ref());
 
-                let mut row = div()
-                    .debug_selector(move || format!("time-entry-row-{id}"))
+                    let left = div()
+                        .flex_grow()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(ui::project_dot(entry.project_id, 9.))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(ui::INK))
+                                        .truncate()
+                                        .child(display_description(&entry.description).to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(ui::pill(status_bg, status_fg).child(status_label))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(ui::INK_MUTED))
+                                        .child(time_range.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(ui::INK_MUTED))
+                                        .truncate()
+                                        .child(format!("· {context}")),
+                                ),
+                        );
+
+                    let fill_w =
+                        (duration_secs as f32 / max_entry_secs as f32 * 72.).clamp(4., 72.);
+                    let mut actions = div()
+                        .w(px(148.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_2();
+                    if !entry.is_running() && !entry.is_invoiced() {
+                        actions = actions.child(
+                            ui::btn_secondary_compact()
+                                .id(("entry-edit", id as u64))
+                                .debug_selector(move || format!("time-entry-edit-{id}"))
+                                .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                                .child(if is_editing { "Editing" } else { "Edit" })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.begin_edit_entry(id);
+                                        cx.notify();
+                                    }),
+                                ),
+                        );
+                    }
+                    if is_running_match {
+                        actions = actions.child(
+                            ui::pill(ui::LIVE_BG, ui::LIVE_FG).child("● Running".to_string()),
+                        );
+                    } else {
+                        actions = actions.child(
+                            ui::btn_continue()
+                                .id(("entry-continue", id as u64))
+                                .debug_selector(move || format!("time-entry-continue-{id}"))
+                                .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                                .child("▶ Continue")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.continue_from_entry(id);
+                                        cx.notify();
+                                    }),
+                                ),
+                        );
+                    }
+
+                    let right = div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w(px(72.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(rgb(0xeef2f0))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(px(fill_w))
+                                        .rounded_full()
+                                        .bg(rgb(ui::project_color(entry.project_id))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(58.))
+                                .flex_shrink_0()
+                                .text_right()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(ui::INK))
+                                .child(duration),
+                        )
+                        .child(div().w(px(86.)).flex_shrink_0().flex().justify_end().child(
+                            match amount_pill {
+                                Some(money) => ui::pill(ui::PRIMARY, 0xffffff).child(money),
+                                None => div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(ui::INK_MUTED))
+                                    .child("—".to_string()),
+                            },
+                        ))
+                        .child(actions);
+
+                    let mut row = div()
+                        .debug_selector(move || format!("time-entry-row-{id}"))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .py(px(10.))
+                        .px_2();
+                    if index > 0 {
+                        row = row.border_t_1().border_color(rgb(ui::CARD_BORDER));
+                    }
+                    if is_editing {
+                        row = row.bg(rgb(ui::SELECTED_ROW)).rounded_md();
+                    }
+                    rows = rows.child(row.child(left).child(right));
+
+                    if is_editing {
+                        if let Some(form) = pending_form.take() {
+                            rows = rows.child(
+                                div()
+                                    .debug_selector(|| "time-inline-edit".to_string())
+                                    .my_2()
+                                    .p_3()
+                                    .rounded_md()
+                                    .bg(rgb(ui::INPUT_BG_IDLE))
+                                    .border_1()
+                                    .border_color(rgb(ui::INPUT_FOCUS))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(ui::card_title("Edit time entry".to_string()))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(rgb(ui::INK_MUTED))
+                                                    .child(format!("{context} · times are local")),
+                                            ),
+                                    )
+                                    .child(form),
+                            );
+                        }
+                    }
+                }
+                month_section =
+                    month_section.child(div().flex().flex_col().gap_2().child(header).child(rows));
+            }
+            history = history.child(month_section);
+        }
+        if month_groups.is_empty()
+            && let Some(selected_month) = self.time_month_filter.as_deref()
+        {
+            history = history.child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(ui::INPUT_BG_IDLE))
+                    .border_1()
+                    .border_color(rgb(ui::CARD_BORDER))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .py(px(10.))
-                    .px_2();
-                if index > 0 {
-                    row = row.border_t_1().border_color(rgb(ui::CARD_BORDER));
-                }
-                if is_editing {
-                    row = row.bg(rgb(ui::SELECTED_ROW)).rounded_md();
-                }
-                rows = rows.child(row.child(left).child(right));
-
-                if is_editing {
-                    if let Some(form) = pending_form.take() {
-                        rows = rows.child(
-                            div()
-                                .debug_selector(|| "time-inline-edit".to_string())
-                                .my_2()
-                                .p_3()
-                                .rounded_md()
-                                .bg(rgb(ui::INPUT_BG_IDLE))
-                                .border_1()
-                                .border_color(rgb(ui::INPUT_FOCUS))
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(ui::card_title("Edit time entry".to_string()))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .text_color(rgb(ui::INK_MUTED))
-                                                .child(format!("{context} · times in UTC")),
-                                        ),
-                                )
-                                .child(form),
-                        );
-                    }
-                }
-            }
-            history = history.child(div().flex().flex_col().gap_2().child(header).child(rows));
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(ui::INK_MUTED))
+                            .child(format!(
+                                "No tasks tracked in {}.",
+                                domain::format_month_label(selected_month, false)
+                            )),
+                    )
+                    .child(
+                        ui::btn_secondary_compact()
+                            .id("time-empty-show-all")
+                            .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                            .child("Show all months")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.time_month_filter = None;
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            );
         }
         let stopped_count = self.all_entries.iter().filter(|e| !e.is_running()).count();
 
-        // Today strip (Timeline): 06:00–22:00 UTC as 16 hourly cells painted
+        // Today strip (Timeline): 06:00–22:00 local as 16 hourly cells painted
         // by project color, live hour translucent. Clicking a cell inspects it.
         let hour_cells =
             today_hour_entry_ids(&self.all_entries, self.running_timer.as_ref(), now);
@@ -3546,7 +3738,7 @@ impl Shell {
                     }
                     top.push_str(&format!(" · {}", row_status_label(entry)));
                     let project_ctx = format!(
-                        "{} · {} UTC",
+                        "{} · {}",
                         self.project_label(entry.project_id),
                         time_range
                     );
@@ -3693,7 +3885,7 @@ impl Shell {
                         div()
                             .text_size(px(12.))
                             .text_color(rgb(ui::INK_MUTED))
-                            .child("06:00 → 22:00 UTC · click a block to inspect or continue"),
+                            .child("06:00 → 22:00 · click a block to inspect or continue"),
                     ),
             )
             .child(strip)
@@ -3716,7 +3908,59 @@ impl Shell {
         }
         strip_card = strip_card.child(selected_detail);
 
-        let summary_card_element = ui::card()
+        let invoice_cta_label = match self.time_month_filter.as_deref() {
+            Some(month) => format!("Create {} invoice →", domain::format_month_label(month, true)),
+            None => "Create invoice from unbilled →".to_string(),
+        };
+        let active_month_banner = self.time_month_filter.as_deref().map(|month| {
+            let found = month_summaries.iter().find(|s| s.month == month);
+            let long_name = domain::format_month_label(month, false);
+            let (tasks_n, total_s, unbilled_s, unbilled_c, billed_str) = match found {
+                Some(m) => (
+                    m.task_count,
+                    m.total_seconds,
+                    m.unbilled_seconds,
+                    m.unbilled_cents,
+                    format_money_totals(&m.billed_amounts, &self.currency),
+                ),
+                None => (0, 0, 0, 0, format_money(0, &self.currency)),
+            };
+            div()
+                .debug_selector(|| "time-selected-month-summary".to_string())
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(rgb(ui::HERO_BG))
+                .border_1()
+                .border_color(rgb(0xcde0d8))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ui::INK))
+                        .child(format!(
+                            "{long_name} · {tasks_n} {} · {} tracked",
+                            if tasks_n == 1 { "task" } else { "tasks" },
+                            format_hms(total_s)
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(ui::INK_MUTED))
+                        .child(format!(
+                            "Unbilled {} ({}) · Billed {billed_str}",
+                            format_hms(unbilled_s),
+                            format_money(unbilled_c, &self.currency)
+                        )),
+                )
+        });
+        let mut summary_card_element = ui::card()
             .debug_selector(|| "time-summary-card".to_string())
             .gap_3()
             .child(
@@ -3731,35 +3975,171 @@ impl Shell {
                             .id("action-create-invoice")
                             .debug_selector(|| "time-create-invoice-btn".to_string())
                             .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
-                            .child("Create invoice from unbilled →")
+                            .child(invoice_cta_label)
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
-                                    this.navigate_to(Page::Invoices);
+                                    this.navigate_to_invoices_for_month(
+                                        this.time_month_filter.clone(),
+                                    );
                                     this.focus_root(window);
                                     cx.notify();
                                 }),
                             ),
                     ),
             )
-            .child(summary_grid)
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(ui::INK_MUTED))
-                    .child(if summary.unbilled_seconds > 0 {
-                        "Unbilled hourly time is ready to invoice. Time is stored in UTC."
-                            .to_string()
-                    } else if summary.billed_seconds > 0 {
-                        "All billable hourly work is invoiced. Time is stored in UTC.".to_string()
-                    } else if stopped_count > 0 {
-                        "Tracked time is non-billable or fixed-price, so there is no hourly amount to invoice. Time is stored in UTC.".to_string()
-                    } else {
-                        "No time tracked yet. Start a timer above — daily totals and unbilled amounts appear here. Time is stored in UTC.".to_string()
-                    }),
-            );
+            .child(summary_grid);
+        if let Some(banner) = active_month_banner {
+            summary_card_element = summary_card_element.child(banner);
+        }
+        summary_card_element = summary_card_element.child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(ui::INK_MUTED))
+                .child(if summary.unbilled_seconds > 0 {
+                    "Unbilled hourly time is ready to invoice. Stored in UTC, shown in your local time."
+                        .to_string()
+                } else if summary.billed_seconds > 0 {
+                    "All billable hourly work is invoiced. Stored in UTC, shown in your local time."
+                        .to_string()
+                } else if stopped_count > 0 {
+                    "Tracked time is non-billable or fixed-price, so there is no hourly amount to invoice. Stored in UTC, shown in your local time."
+                        .to_string()
+                } else {
+                    "No time tracked yet. Start a timer above — daily totals and unbilled amounts appear here. Stored in UTC, shown in your local time."
+                        .to_string()
+                }),
+        );
 
-        let history_card = ui::card()
+        let history_title = match self.time_month_filter.as_deref() {
+            Some(month) => format!(
+                "History · {} · {visible_stopped_count}",
+                domain::format_month_label(month, true)
+            ),
+            None => format!("History · {stopped_count}"),
+        };
+        let history_subtitle = if stopped_count == 0 {
+            "No time entries yet. Start the timer or add manual time.".to_string()
+        } else if let Some(month) = self.time_month_filter.as_deref() {
+            format!(
+                "Showing {} of {stopped_count} tasks in {} · continue any task to restart its timer",
+                visible_stopped_count,
+                domain::format_month_label(month, false)
+            )
+        } else {
+            "Grouped by month and day across all projects · click a month to filter or invoice".to_string()
+        };
+
+        let mut history_header_actions = div().flex().items_center().gap_2().flex_shrink_0();
+        if self.time_month_filter.is_some() {
+            history_header_actions = history_header_actions.child(
+                ui::btn_secondary_compact()
+                    .id("time-filter-clear")
+                    .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                    .child("All months")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.time_month_filter = None;
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+        history_header_actions = history_header_actions.child(
+            ui::btn_secondary_compact()
+                .id("time-refresh")
+                .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                .child("Refresh data")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.refresh();
+                        cx.notify();
+                    }),
+                ),
+        );
+
+        let mut month_filter_bar = div()
+            .debug_selector(|| "time-month-filter".to_string())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2();
+        let show_month_filter = !month_summaries.is_empty() || self.time_month_filter.is_some();
+        if show_month_filter {
+            let all_selected = self.time_month_filter.is_none();
+            month_filter_bar = month_filter_bar.child(
+                ui::filter_chip("time-month-pill-all", all_selected)
+                    .debug_selector(|| "time-month-pill-all".to_string())
+                    .child(format!("All months ({stopped_count})"))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.time_month_filter = None;
+                            cx.notify();
+                        }),
+                    ),
+            );
+            for summary in &month_summaries {
+                let month_key = summary.month.clone();
+                let selected = self.time_month_filter.as_deref() == Some(month_key.as_str());
+                let short_month = domain::format_month_label(&month_key, true);
+                let mut chip =
+                    ui::filter_chip(("time-month-pill", month_element_id(&month_key)), selected)
+                        .debug_selector({
+                            let key = month_key.clone();
+                            move || format!("time-month-pill-{key}")
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(format!(
+                            "{short_month} · {} · {}",
+                            summary.task_count,
+                            format_hms(summary.total_seconds)
+                        ));
+                if summary.unbilled_cents > 0 {
+                    chip = chip.child(
+                        div()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(rgb(if selected { 0xfcd34d } else { 0xd97706 })),
+                    );
+                }
+                month_filter_bar = month_filter_bar.child(chip.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        if this.time_month_filter.as_deref() == Some(month_key.as_str()) {
+                            this.time_month_filter = None;
+                        } else {
+                            this.time_month_filter = Some(month_key.clone());
+                        }
+                        cx.notify();
+                    }),
+                ));
+            }
+            if let Some(active_month) = self.time_month_filter.as_deref()
+                && !month_summaries.iter().any(|s| s.month == active_month)
+            {
+                let key = active_month.to_string();
+                let short_month = domain::format_month_label(&key, true);
+                month_filter_bar = month_filter_bar.child(
+                    ui::filter_chip(("time-month-pill-empty", month_element_id(&key)), true)
+                        .child(format!("{short_month} · 0"))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.time_month_filter = None;
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+        }
+
+        let mut history_card = ui::card()
             .debug_selector(|| "time-history-card".to_string())
             .gap_3()
             .child(
@@ -3773,40 +4153,25 @@ impl Shell {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(ui::card_title(format!("History · {stopped_count}")))
+                            .child(ui::card_title(history_title))
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(ui::INK_MUTED))
-                                    .child(if stopped_count == 0 {
-                                        "No time entries yet. Start the timer or add manual time."
-                                            .to_string()
-                                    } else {
-                                        "Grouped by day across all projects · continue any task to restart its timer".to_string()
-                                    }),
+                                    .child(history_subtitle),
                             ),
                     )
-                    .child(
-                        ui::btn_secondary_compact()
-                            .id("time-refresh")
-                            .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
-                            .child("Refresh data")
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.refresh();
-                                    cx.notify();
-                                }),
-                            ),
-                    ),
-            )
-            .child(history)
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(ui::INK_MUTED))
-                    .child("Invoiced entries are locked from editing (you can still continue them as a new timer). Cancel a draft invoice to release entries."),
+                    .child(history_header_actions),
             );
+        if show_month_filter {
+            history_card = history_card.child(month_filter_bar);
+        }
+        let history_card = history_card.child(history).child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(ui::INK_MUTED))
+                .child("Invoiced entries are locked from editing (you can still continue them as a new timer). Cancel a draft invoice to release entries."),
+        );
 
         let project_card = ui::card()
             .debug_selector(|| "time-project-card".to_string())
@@ -3867,29 +4232,475 @@ impl Shell {
     }
 
     fn invoices_content(&self, cx: &Context<Self>) -> impl IntoElement {
+        let month_filter = self.invoice_month_filter.as_deref();
         let mut project_rows = div().flex().flex_col().gap_2();
         for project in &self.projects {
-            project_rows = project_rows.child(self.project_button(
-                project.id,
-                format!(
-                    "{} · {}",
-                    project.name,
-                    self.client_label(project.client_id)
-                ),
-                cx,
-            ));
+            let pid = project.id;
+            let selected = self.selected_project_id == Some(pid);
+            let (filtered_n, _, filtered_cents) = unbilled_project_summary(
+                project,
+                &self.all_entries,
+                &self.all_milestones,
+                month_filter,
+            );
+            let (all_n, _, all_cents) =
+                unbilled_project_summary(project, &self.all_entries, &self.all_milestones, None);
+            let badge = if filtered_n > 0 {
+                ui::pill(ui::AMBER_BG, ui::AMBER_FG).child(format!(
+                    "{filtered_n} ready · {}",
+                    format_money(filtered_cents, &self.currency)
+                ))
+            } else if month_filter.is_some() && all_n > 0 {
+                ui::pill(ui::SECONDARY_BG, ui::INK_MUTED).child(format!(
+                    "0 in period ({} overall)",
+                    format_money(all_cents, &self.currency)
+                ))
+            } else {
+                ui::pill(ui::SECONDARY_BG, ui::INK_MUTED).child("Nothing unbilled".to_string())
+            };
+            project_rows = project_rows.child(
+                ui::selectable_row(selected)
+                    .id(("project-select", pid as u64))
+                    .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .flex_1()
+                            .child(ui::project_dot(pid, 9.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(if selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .truncate()
+                                            .child(format!(
+                                                "{} · {}",
+                                                project.name,
+                                                self.client_label(project.client_id)
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(ui::INK_MUTED))
+                                            .truncate()
+                                            .child(self.project_rate_label(pid)),
+                                    ),
+                            ),
+                    )
+                    .child(badge)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            let client_id = this
+                                .projects
+                                .iter()
+                                .find(|p| p.id == pid)
+                                .map(|p| p.client_id);
+                            this.selected_project_id = Some(pid);
+                            this.selected_client_id = client_id;
+                            this.refresh();
+                            cx.notify();
+                        }),
+                    ),
+            );
         }
+
+        let selected_project = self
+            .selected_project_id
+            .and_then(|id| self.projects.iter().find(|p| p.id == id));
+
+        let mut billing_period_section = div().flex().flex_col().gap_3();
+        if let Some(project) = selected_project {
+            let unbilled_months =
+                unbilled_months_for_project(project, &self.all_entries, &self.all_milestones);
+            let (all_n, _, all_cents) =
+                unbilled_project_summary(project, &self.all_entries, &self.all_milestones, None);
+
+            let mut period_pills = div()
+                .debug_selector(|| "invoices-month-filter".to_string())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    ui::filter_chip("invoice-month-pill-all", month_filter.is_none())
+                        .debug_selector(|| "invoice-month-pill-all".to_string())
+                        .child(if all_n > 0 {
+                            format!(
+                                "All unbilled · {all_n} · {}",
+                                format_money(all_cents, &self.currency)
+                            )
+                        } else {
+                            "All unbilled · 0".to_string()
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.invoice_month_filter = None;
+                                cx.notify();
+                            }),
+                        ),
+                );
+
+            for (month_key, count, _secs, cents) in &unbilled_months {
+                let key = month_key.clone();
+                let selected = month_filter == Some(key.as_str());
+                let short_month = domain::format_month_label(&key, true);
+                period_pills = period_pills.child(
+                    ui::filter_chip(("invoice-month-pill", month_element_id(&key)), selected)
+                        .debug_selector({
+                            let selector_key = key.clone();
+                            move || format!("invoice-month-pill-{selector_key}")
+                        })
+                        .child(format!(
+                            "{short_month} · {count} · {}",
+                            format_money(*cents, &self.currency)
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if this.invoice_month_filter.as_deref() == Some(key.as_str()) {
+                                    this.invoice_month_filter = None;
+                                } else {
+                                    this.invoice_month_filter = Some(key.clone());
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+            if let Some(active_month) = month_filter
+                && !unbilled_months.iter().any(|(m, _, _, _)| m == active_month)
+            {
+                let key = active_month.to_string();
+                let short_month = domain::format_month_label(&key, true);
+                period_pills = period_pills.child(
+                    ui::filter_chip(("invoice-month-pill-empty", month_element_id(&key)), true)
+                        .debug_selector(move || format!("invoice-month-pill-{key}"))
+                        .child(format!("{short_month} · 0"))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.invoice_month_filter = None;
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+
+            let period_label = month_filter
+                .map(|m| domain::format_month_label(m, false))
+                .unwrap_or_else(|| "All unbilled".to_string());
+            let (preview_count, preview_secs, preview_cents) = unbilled_project_summary(
+                project,
+                &self.all_entries,
+                &self.all_milestones,
+                month_filter,
+            );
+            let mut preview_header_right = div().flex().items_center().gap_2().flex_shrink_0();
+            if preview_count > 0 {
+                let count_label = match project.billing {
+                    domain::BillingType::Hourly => format!(
+                        "{preview_count} {} · {}",
+                        if preview_count == 1 { "task" } else { "tasks" },
+                        format_hms(preview_secs)
+                    ),
+                    domain::BillingType::FixedPrice => format!(
+                        "{preview_count} {}",
+                        if preview_count == 1 {
+                            "milestone"
+                        } else {
+                            "milestones"
+                        }
+                    ),
+                };
+                preview_header_right = preview_header_right
+                    .child(ui::pill(0xe7eeeb, ui::INK).child(count_label))
+                    .child(
+                        ui::pill(ui::PRIMARY, 0xffffff)
+                            .child(format_money(preview_cents, &self.currency)),
+                    );
+            }
+
+            let mut preview_box = div()
+                .debug_selector(|| "invoices-unbilled-preview".to_string())
+                .p_3()
+                .rounded_md()
+                .bg(rgb(ui::INPUT_BG_IDLE))
+                .border_1()
+                .border_color(rgb(ui::CARD_BORDER))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(ui::INK))
+                                .truncate()
+                                .child(format!("Included in draft · {} · {period_label}", project.name)),
+                        )
+                        .child(preview_header_right),
+                );
+
+            let empty_preview_row = |empty_msg: String| {
+                let mut empty_row = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(ui::INK_MUTED))
+                            .child(empty_msg),
+                    );
+                if month_filter.is_some() && all_n > 0 {
+                    empty_row = empty_row.child(
+                        ui::btn_secondary_compact()
+                            .id("invoice-preview-show-all")
+                            .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                            .child("Show all unbilled")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.invoice_month_filter = None;
+                                    cx.notify();
+                                }),
+                            ),
+                    );
+                }
+                empty_row
+            };
+
+            match project.billing {
+                domain::BillingType::Hourly => {
+                    let entries = unbilled_entries_for_project(
+                        project.id,
+                        &self.all_entries,
+                        month_filter,
+                    );
+                    if entries.is_empty() {
+                        let empty_msg = match month_filter {
+                            Some(m) => format!(
+                                "No unbilled billable tasks for {} in {}.",
+                                project.name,
+                                domain::format_month_label(m, false)
+                            ),
+                            None => format!(
+                                "No unbilled billable tasks ready for {}.",
+                                project.name
+                            ),
+                        };
+                        preview_box = preview_box.child(empty_preview_row(empty_msg));
+                    } else {
+                        let mut list = div().flex().flex_col();
+                        for (idx, entry) in entries.iter().enumerate() {
+                            let secs = entry.duration_seconds().unwrap_or(0);
+                            let amount =
+                                domain::amount_for_seconds(secs, project.hourly_rate_cents)
+                                    .unwrap_or(0);
+                            let date_str = domain::local_date_from_unix(entry.start_at);
+                            let time_range =
+                                format_entry_time_range(entry.start_at, entry.end_at);
+                            let mut row = div()
+                                .debug_selector({
+                                    let eid = entry.id;
+                                    move || format!("invoices-preview-entry-{eid}")
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .py(px(6.));
+                            if idx > 0 {
+                                row = row.border_t_1().border_color(rgb(ui::CARD_BORDER));
+                            }
+                            row = row
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(ui::INK))
+                                                .truncate()
+                                                .child(
+                                                    display_description(&entry.description)
+                                                        .to_string(),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(ui::INK_MUTED))
+                                                .child(format!("{date_str} · {time_range}")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(ui::INK_MUTED))
+                                                .child(format_hms(secs)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(ui::INK))
+                                                .child(format_money(amount, &self.currency)),
+                                        ),
+                                );
+                            list = list.child(row);
+                        }
+                        preview_box = preview_box.child(list);
+                    }
+                    if let Some(timer) = self
+                        .running_timer
+                        .as_ref()
+                        .filter(|t| t.project_id == project.id && t.billable)
+                    {
+                        preview_box = preview_box.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(ui::INK_MUTED))
+                                .child(format!(
+                                    "Active timer \"{}\" is still running and will be excluded until stopped.",
+                                    display_description(&timer.description)
+                                )),
+                        );
+                    }
+                }
+                domain::BillingType::FixedPrice => {
+                    let milestones = unbilled_milestones_for_project(
+                        project.id,
+                        &self.all_milestones,
+                        month_filter,
+                    );
+                    if milestones.is_empty() {
+                        let empty_msg = match month_filter {
+                            Some(m) => format!(
+                                "No delivered milestones ready for {} in {}.",
+                                project.name,
+                                domain::format_month_label(m, false)
+                            ),
+                            None => format!(
+                                "No delivered uninvoiced milestones ready for {}.",
+                                project.name
+                            ),
+                        };
+                        preview_box = preview_box.child(empty_preview_row(empty_msg));
+                    } else {
+                        let mut list = div().flex().flex_col();
+                        for (idx, ms) in milestones.iter().enumerate() {
+                            let delivered = ms
+                                .delivered_at
+                                .map(domain::local_date_from_unix)
+                                .unwrap_or_else(|| "Delivered".to_string());
+                            let mut row = div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .py(px(6.));
+                            if idx > 0 {
+                                row = row.border_t_1().border_color(rgb(ui::CARD_BORDER));
+                            }
+                            row = row
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(ui::INK))
+                                                .truncate()
+                                                .child(ms.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(ui::INK_MUTED))
+                                                .child(format!("Delivered {delivered}")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(ui::INK))
+                                        .child(format_money(ms.amount_cents, &self.currency)),
+                                );
+                            list = list.child(row);
+                        }
+                        preview_box = preview_box.child(list);
+                    }
+                }
+            }
+
+            billing_period_section = billing_period_section
+                .child(ui::field_label("Billing period".to_string()))
+                .child(period_pills)
+                .child(preview_box);
+        }
+
+        let create_btn_label = match month_filter {
+            Some(month) => format!(
+                "Create invoice draft ({})",
+                domain::format_month_label(month, true)
+            ),
+            None => "Create invoice draft".to_string(),
+        };
         let create_panel = div()
             .flex()
             .flex_col()
-            .gap_2()
-            .child("Create a draft from unbilled work for the selected project.")
+            .gap_3()
+            .child(billing_period_section)
             .child(self.text_field("Issue date (YYYY-MM-DD)", Field::InvoiceDate, cx))
             .child(
                 ui::btn_primary()
                     .id("invoice-create-draft")
+                    .debug_selector(|| "invoices-create-draft-btn".to_string())
                     .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
-                    .child("Create invoice draft")
+                    .child(create_btn_label)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -3899,40 +4710,79 @@ impl Shell {
                     ),
             );
 
+        let today = domain::local_date_from_unix(storage::now_unix());
         let mut invoice_rows = div().flex().flex_col().gap_2();
         for invoice in &self.invoices {
             let id = invoice.id;
             let selected = self.selected_invoice_id == Some(id);
-            let label = format!(
-                "{} · {} · {} · {} · due {}",
+            let is_overdue = domain::is_overdue(invoice.status, &invoice.due_date, &today);
+            let (status_bg, status_fg, status_text) = if is_overdue {
+                (ui::DANGER_BG, ui::DANGER_TEXT, "Overdue")
+            } else {
+                match invoice.status {
+                    domain::InvoiceStatus::Draft => (ui::AMBER_BG, ui::AMBER_FG, "Draft"),
+                    domain::InvoiceStatus::Sent => (ui::HERO_BG, ui::INK, "Sent"),
+                    domain::InvoiceStatus::Paid => (ui::LIVE_BG, ui::LIVE_FG, "Paid"),
+                }
+            };
+            let title = format!(
+                "{} · {}",
                 invoice
                     .number
                     .clone()
                     .unwrap_or_else(|| format!("Draft {}", id)),
                 self.project_label(invoice.project_id),
-                format!("{:?}", invoice.status),
-                format_money(invoice.total_cents, &invoice.currency),
-                invoice.due_date
             );
+            let period = invoice_period_for_invoice(id, &self.all_entries, &self.all_milestones);
+            let subline = match period {
+                Some(p) => format!("Issued {} · due {} · Tasks: {p}", invoice.issue_date, invoice.due_date),
+                None => format!("Issued {} · due {}", invoice.issue_date, invoice.due_date),
+            };
             invoice_rows = invoice_rows.child(
-                div()
+                ui::selectable_row(selected)
                     .id(("invoice-select", id as u64))
-                    .p_2()
-                    .bg(if selected {
-                        rgb(0xd6d3d1)
-                    } else {
-                        rgb(0xe7e5e4)
-                    })
-                    .hover(|style| {
-                        style.bg(if selected {
-                            rgb(0xd6d3d1)
-                        } else {
-                            rgb(0xffffff)
-                        })
-                    })
                     .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
-                    .cursor_pointer()
-                    .child(label)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(ui::INK_MUTED))
+                                    .truncate()
+                                    .child(subline),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui::pill(status_bg, status_fg).child(status_text.to_string()))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(ui::INK))
+                                    .child(format_money(invoice.total_cents, &invoice.currency)),
+                            ),
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -3947,18 +4797,72 @@ impl Shell {
 
         let detail = if let Some(document) = &self.invoice_document {
             let invoice = &document.invoice;
-            let mut lines = div().flex().flex_col().gap_2();
-            for line in &document.lines {
+            let period_summary =
+                invoice_period_label(&document.lines, &self.all_entries, &self.all_milestones);
+            let mut lines = div().flex().flex_col();
+            for (idx, line) in document.lines.iter().enumerate() {
                 let quantity = line
                     .quantity_seconds
                     .map(format_duration)
                     .unwrap_or_else(|| "—".to_string());
-                lines = lines.child(format!(
-                    "{} · {} · {}",
-                    display_description(&line.description),
-                    quantity,
-                    format_money(line.amount_cents, &document.currency)
-                ));
+                let date_meta =
+                    invoice_line_date_info(line.source, &self.all_entries, &self.all_milestones)
+                        .map(|(date, range)| match range {
+                            Some(r) => format!("{date} · {r}"),
+                            None => format!("Delivered {date}"),
+                        });
+                let mut row = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .py(px(6.));
+                if idx > 0 {
+                    row = row.border_t_1().border_color(rgb(ui::CARD_BORDER));
+                }
+                let mut left = div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ui::INK))
+                            .truncate()
+                            .child(display_description(&line.description).to_string()),
+                    );
+                if let Some(meta) = date_meta {
+                    left = left.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(ui::INK_MUTED))
+                            .child(meta),
+                    );
+                }
+                row = row.child(left).child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(ui::INK_MUTED))
+                                .child(quantity),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(ui::INK))
+                                .child(format_money(line.amount_cents, &document.currency)),
+                        ),
+                );
+                lines = lines.child(row);
             }
             let mut actions = div().flex().flex_col().gap_2();
             actions = actions.child(
@@ -4050,26 +4954,69 @@ impl Shell {
                 }
                 domain::InvoiceStatus::Paid => {}
             }
-            div()
+            let mut detail_col = div()
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(format!(
-                    "Invoice {} · {:?}",
-                    invoice.number.clone().unwrap_or_else(|| format!("Draft {}", invoice.id)),
-                    invoice.status
-                ))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(ui::INK))
+                        .child(format!(
+                            "Invoice {} · {:?}",
+                            invoice
+                                .number
+                                .clone()
+                                .unwrap_or_else(|| format!("Draft {}", invoice.id)),
+                            invoice.status
+                        )),
+                )
                 .child(format!("Client: {}", document.client.name))
                 .child(format!("Project: {}", document.project.name))
-                .child(format!("Issued {} · due {}", invoice.issue_date, invoice.due_date))
-                .child(lines)
                 .child(format!(
-                    "Total: {}",
-                    format_money(invoice.total_cents, &document.currency)
-                ))
-                .child("Tax is not calculated. Check your local tax requirements before sending.")
-                .child("Drafts reserve their source entries/milestones. Cancel a draft to release them.")
-                .child("Marking an invoice sent assigns its number and status only; it does not send email.")
+                    "Issued {} · due {}",
+                    invoice.issue_date, invoice.due_date
+                ));
+            if let Some(period) = period_summary {
+                detail_col = detail_col.child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ui::INK))
+                        .child(format!("Tasks period: {period}")),
+                );
+            }
+            detail_col
+                .child(lines)
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(ui::INK))
+                        .child(format!(
+                            "Total: {}",
+                            format_money(invoice.total_cents, &document.currency)
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(ui::INK_MUTED))
+                        .child("Tax is not calculated. Check your local tax requirements before sending."),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(ui::INK_MUTED))
+                        .child("Drafts reserve their source entries/milestones. Cancel a draft to release them."),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(ui::INK_MUTED))
+                        .child("Marking an invoice sent assigns its number and status only; it does not send email."),
+                )
                 .child(actions)
         } else {
             div().child("Select an invoice to review it, or create a draft from unbilled work.")
@@ -4102,21 +5049,22 @@ impl Shell {
             .gap_4()
             .child(
                 ui::card()
+                    .debug_selector(|| "invoices-create-card".to_string())
                     .gap_3()
-                    .child("Create a new draft")
+                    .child(ui::card_title("Create a new draft".to_string()))
                     .child(project_selection)
                     .child(create_panel),
             )
             .child(
                 ui::card()
                     .gap_3()
-                    .child("Invoice history")
+                    .child(ui::card_title("Invoice history".to_string()))
                     .child(invoice_list),
             )
             .child(
                 ui::card()
                     .gap_3()
-                    .child("Invoice details")
+                    .child(ui::card_title("Invoice details".to_string()))
                     .child(detail),
             )
     }
@@ -4422,64 +5370,52 @@ fn format_money(cents: i64, currency: &str) -> String {
     format!("{} {}", currency, format_amount_input(cents))
 }
 
-fn parse_utc_datetime(date: &str, time: &str) -> Result<i64, String> {
-    let midnight = domain::iso_date_to_unix_seconds(date).map_err(|error| error.to_string())?;
-    let bad = "Time must be a valid 24-hour HH:MM or HH:MM:SS value in UTC.";
-    let parts: Vec<i64> = time
-        .trim()
-        .split(':')
-        .map(str::parse)
-        .collect::<Result<_, _>>()
-        .map_err(|_| bad.to_string())?;
-    let (hour, minute, second) = match parts.as_slice() {
-        &[h, m] => (h, m, 0),
-        &[h, m, s] => (h, m, s),
-        _ => return Err(bad.to_string()),
-    };
-    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
-        return Err(bad.to_string());
-    }
-    midnight
-        .checked_add(hour * 3_600 + minute * 60 + second)
-        .ok_or_else(|| "Date and time are outside the supported range.".to_string())
+fn parse_local_datetime(date: &str, time: &str) -> Result<i64, String> {
+    domain::local_datetime_to_unix(date, time).map_err(|error| {
+        let msg = error.to_string();
+        if msg.contains(' ') {
+            // `InvalidDate("2024-03-04 25:00")` → friendly time error.
+            "Time must be a valid 24-hour HH:MM or HH:MM:SS value.".to_string()
+        } else {
+            msg
+        }
+    })
 }
 
-fn format_time_utc(timestamp: i64) -> String {
-    let seconds = timestamp.rem_euclid(86_400);
-    format!("{:02}:{:02}", seconds / 3_600, (seconds % 3_600) / 60)
+fn format_time_local(timestamp: i64) -> String {
+    domain::format_local_hm(timestamp)
 }
 
-fn format_edit_time_utc(timestamp: i64) -> String {
-    let (hm, s) = (format_time_utc(timestamp), timestamp.rem_euclid(60));
-    if s == 0 { hm } else { format!("{hm}:{s:02}") }
+fn format_edit_time_local(timestamp: i64) -> String {
+    domain::format_local_edit_time(timestamp)
 }
 
 fn format_entry_time_range(start_at: i64, end_at: Option<i64>) -> String {
-    let start = format_time_utc(start_at);
+    let start = format_time_local(start_at);
     let Some(end) = end_at else { return start };
     // Sub-minute entries need second precision or the range collapses to
     // "09:00–09:00"; longer entries read cleaner at minute precision.
     let range = if end - start_at < 60 {
         format!(
             "{}–{}",
-            format_edit_time_utc(start_at),
-            format_edit_time_utc(end)
+            format_edit_time_local(start_at),
+            format_edit_time_local(end)
         )
     } else {
-        format!("{start}–{}", format_time_utc(end))
+        format!("{start}–{}", format_time_local(end))
     };
-    if start_at.div_euclid(86_400) == end.div_euclid(86_400) {
+    if domain::local_date_from_unix(start_at) == domain::local_date_from_unix(end) {
         range
     } else {
-        format!("{range} ({})", domain::iso_date_from_unix(end))
+        format!("{range} ({})", domain::local_date_from_unix(end))
     }
 }
 
-fn format_timestamp_utc(timestamp: i64) -> String {
+fn format_timestamp_local(timestamp: i64) -> String {
     format!(
         "{} {}",
-        domain::iso_date_from_unix(timestamp),
-        format_time_utc(timestamp)
+        domain::local_date_from_unix(timestamp),
+        format_time_local(timestamp)
     )
 }
 
@@ -4545,21 +5481,317 @@ fn day_label_for(day: &str, today: &str, yesterday: &str) -> String {
     }
 }
 
-/// Consecutive day grouping for the history list. Input must already be in
-/// display order (`ORDER BY start_at DESC`); the running timer is excluded so
-/// it lives in the panel above. Returns `(day, entries)` in first-seen order.
-fn group_time_entries_by_day<'a>(
-    entries: &'a [domain::TimeEntry],
+fn group_entries_by_day_refs<'a>(
+    entries: impl IntoIterator<Item = &'a domain::TimeEntry>,
 ) -> Vec<(String, Vec<&'a domain::TimeEntry>)> {
     let mut groups: Vec<(String, Vec<&'a domain::TimeEntry>)> = Vec::new();
-    for entry in entries.iter().filter(|e| !e.is_running()) {
-        let day = domain::iso_date_from_unix(entry.start_at);
+    for entry in entries {
+        if entry.is_running() {
+            continue;
+        }
+        let day = domain::local_date_from_unix(entry.start_at);
         match groups.last_mut() {
             Some((last_day, items)) if *last_day == day => items.push(entry),
             _ => groups.push((day, vec![entry])),
         }
     }
     groups
+}
+
+/// Consecutive day grouping for the history list. Input must already be in
+/// display order (`ORDER BY start_at DESC`); the running timer is excluded so
+/// it lives in the panel above. Returns `(day, entries)` in first-seen order.
+#[cfg(test)]
+fn group_time_entries_by_day<'a>(
+    entries: &'a [domain::TimeEntry],
+) -> Vec<(String, Vec<&'a domain::TimeEntry>)> {
+    group_entries_by_day_refs(entries.iter())
+}
+
+/// Monthly summary of stopped tasks (time entries) for a single `YYYY-MM` month.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MonthSummary {
+    month: String,
+    task_count: usize,
+    unbilled_count: usize,
+    invoiced_count: usize,
+    total_seconds: i64,
+    unbilled_seconds: i64,
+    unbilled_cents: i64,
+    billed_seconds: i64,
+    billed_amounts: Vec<(String, i64)>,
+}
+
+struct MonthHistoryGroup<'a> {
+    summary: MonthSummary,
+    days: Vec<(String, Vec<&'a domain::TimeEntry>)>,
+}
+
+fn summarize_month_entries(
+    month: &str,
+    items: &[&domain::TimeEntry],
+    projects: &[domain::Project],
+    invoices: &[storage::Invoice],
+    current_currency: &str,
+) -> MonthSummary {
+    let mut unbilled_count = 0usize;
+    let mut invoiced_count = 0usize;
+    let mut total_seconds = 0i64;
+    let mut unbilled_seconds = 0i64;
+    let mut unbilled_cents = 0i64;
+    let mut billed_seconds = 0i64;
+    let mut billed_by_currency = BTreeMap::<String, i64>::new();
+
+    for entry in items {
+        let secs = entry.duration_seconds().unwrap_or(0);
+        total_seconds = total_seconds.saturating_add(secs);
+        if entry.is_invoiced() {
+            invoiced_count += 1;
+        }
+        let Some(cents) = row_amount_cents(entry, projects) else {
+            continue;
+        };
+        if entry.is_invoiced() {
+            billed_seconds = billed_seconds.saturating_add(secs);
+            let currency = entry_currency(entry, invoices, current_currency);
+            let total = billed_by_currency.entry(currency.to_string()).or_insert(0);
+            *total = total.saturating_add(cents);
+        } else {
+            unbilled_count += 1;
+            unbilled_seconds = unbilled_seconds.saturating_add(secs);
+            unbilled_cents = unbilled_cents.saturating_add(cents);
+        }
+    }
+
+    MonthSummary {
+        month: month.to_string(),
+        task_count: items.len(),
+        unbilled_count,
+        invoiced_count,
+        total_seconds,
+        unbilled_seconds,
+        unbilled_cents,
+        billed_seconds,
+        billed_amounts: billed_by_currency.into_iter().collect(),
+    }
+}
+
+/// Groups stopped entries by local calendar month (`YYYY-MM`, newest first) and
+/// then by local calendar day within each month. When `month_filter` is `Some`,
+/// only that month is returned.
+fn group_time_entries_by_month<'a>(
+    entries: &'a [domain::TimeEntry],
+    projects: &[domain::Project],
+    invoices: &[storage::Invoice],
+    current_currency: &str,
+    month_filter: Option<&str>,
+) -> Vec<MonthHistoryGroup<'a>> {
+    let mut by_month: BTreeMap<String, Vec<&'a domain::TimeEntry>> = BTreeMap::new();
+    for entry in entries.iter().filter(|e| !e.is_running()) {
+        let month = domain::local_month_from_unix(entry.start_at);
+        if month_filter.is_some_and(|target| target != month) {
+            continue;
+        }
+        by_month.entry(month).or_default().push(entry);
+    }
+
+    by_month
+        .into_iter()
+        .rev()
+        .map(|(month, mut items)| {
+            items.sort_by(|a, b| b.start_at.cmp(&a.start_at).then_with(|| b.id.cmp(&a.id)));
+            let summary =
+                summarize_month_entries(&month, &items, projects, invoices, current_currency);
+            let days = group_entries_by_day_refs(items.iter().copied());
+            MonthHistoryGroup { summary, days }
+        })
+        .collect()
+}
+
+/// Monthly rollups across all stopped entries (newest month first).
+fn summarize_months(
+    entries: &[domain::TimeEntry],
+    projects: &[domain::Project],
+    invoices: &[storage::Invoice],
+    current_currency: &str,
+) -> Vec<MonthSummary> {
+    group_time_entries_by_month(entries, projects, invoices, current_currency, None)
+        .into_iter()
+        .map(|group| group.summary)
+        .collect()
+}
+
+fn unbilled_entries_for_project<'a>(
+    project_id: domain::Id,
+    entries: &'a [domain::TimeEntry],
+    month_filter: Option<&str>,
+) -> Vec<&'a domain::TimeEntry> {
+    let mut matched: Vec<&'a domain::TimeEntry> = entries
+        .iter()
+        .filter(|e| {
+            e.project_id == project_id
+                && e.billable
+                && !e.is_invoiced()
+                && !e.is_running()
+                && month_filter.is_none_or(|m| domain::local_month_from_unix(e.start_at) == m)
+        })
+        .collect();
+    matched.sort_by(|a, b| b.start_at.cmp(&a.start_at).then_with(|| b.id.cmp(&a.id)));
+    matched
+}
+
+fn unbilled_milestones_for_project<'a>(
+    project_id: domain::Id,
+    milestones: &'a [domain::Milestone],
+    month_filter: Option<&str>,
+) -> Vec<&'a domain::Milestone> {
+    milestones
+        .iter()
+        .filter(|m| {
+            m.project_id == project_id
+                && m.is_delivered()
+                && !m.is_invoiced()
+                && month_filter.is_none_or(|target| {
+                    m.delivered_at
+                        .is_some_and(|ts| domain::local_month_from_unix(ts) == target)
+                })
+        })
+        .collect()
+}
+
+/// Summary `(item_count, total_seconds, total_cents)` of unbilled work ready
+/// to invoice for `project`, optionally filtered to `YYYY-MM`.
+fn unbilled_project_summary(
+    project: &domain::Project,
+    entries: &[domain::TimeEntry],
+    milestones: &[domain::Milestone],
+    month_filter: Option<&str>,
+) -> (usize, i64, i64) {
+    let lines = match project.billing {
+        domain::BillingType::Hourly => {
+            domain::hourly_invoice_lines_for_month(project, entries, month_filter)
+        }
+        domain::BillingType::FixedPrice => {
+            domain::milestone_invoice_lines_for_month(project, milestones, month_filter)
+        }
+    };
+    match lines {
+        Ok(lines) => {
+            let secs = lines.iter().filter_map(|l| l.quantity_seconds).sum();
+            let cents = domain::invoice_total(&lines).unwrap_or(0);
+            (lines.len(), secs, cents)
+        }
+        Err(_) => (0, 0, 0),
+    }
+}
+
+/// Distinct `YYYY-MM` months with unbilled work on `project` (newest first),
+/// returning `(month, item_count, total_seconds, total_cents)`.
+fn unbilled_months_for_project(
+    project: &domain::Project,
+    entries: &[domain::TimeEntry],
+    milestones: &[domain::Milestone],
+) -> Vec<(String, usize, i64, i64)> {
+    let mut months: BTreeSet<String> = BTreeSet::new();
+    match project.billing {
+        domain::BillingType::Hourly => {
+            for entry in unbilled_entries_for_project(project.id, entries, None) {
+                months.insert(domain::local_month_from_unix(entry.start_at));
+            }
+        }
+        domain::BillingType::FixedPrice => {
+            for ms in unbilled_milestones_for_project(project.id, milestones, None) {
+                if let Some(ts) = ms.delivered_at {
+                    months.insert(domain::local_month_from_unix(ts));
+                }
+            }
+        }
+    }
+    months
+        .into_iter()
+        .rev()
+        .filter_map(|month| {
+            let (count, secs, cents) =
+                unbilled_project_summary(project, entries, milestones, Some(&month));
+            (count > 0).then_some((month, count, secs, cents))
+        })
+        .collect()
+}
+
+fn invoice_line_date_info(
+    source: domain::LineSource,
+    entries: &[domain::TimeEntry],
+    milestones: &[domain::Milestone],
+) -> Option<(String, Option<String>)> {
+    match source {
+        domain::LineSource::TimeEntry(id) => entries.iter().find(|e| e.id == id).map(|e| {
+            (
+                domain::local_date_from_unix(e.start_at),
+                Some(format_entry_time_range(e.start_at, e.end_at)),
+            )
+        }),
+        domain::LineSource::Milestone(id) => milestones
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| m.delivered_at)
+            .map(|ts| (domain::local_date_from_unix(ts), None)),
+    }
+}
+
+fn format_month_span(months: &BTreeSet<String>) -> Option<String> {
+    let first = months.iter().next()?;
+    let last = months.iter().next_back()?;
+    if first == last {
+        Some(domain::format_month_label(first, false))
+    } else {
+        Some(format!(
+            "{} – {}",
+            domain::format_month_label(first, true),
+            domain::format_month_label(last, true)
+        ))
+    }
+}
+
+fn month_element_id(month: &str) -> u64 {
+    if month.len() == 7
+        && let (Ok(y), Ok(m)) = (month[0..4].parse::<u64>(), month[5..7].parse::<u64>())
+    {
+        return y * 100 + m;
+    }
+    0
+}
+
+fn invoice_period_label(
+    lines: &[domain::InvoiceLine],
+    entries: &[domain::TimeEntry],
+    milestones: &[domain::Milestone],
+) -> Option<String> {
+    let mut months: BTreeSet<String> = BTreeSet::new();
+    for line in lines {
+        if let Some((date, _)) = invoice_line_date_info(line.source, entries, milestones)
+            && date.len() >= 7
+        {
+            months.insert(date[..7].to_string());
+        }
+    }
+    format_month_span(&months)
+}
+
+fn invoice_period_for_invoice(
+    invoice_id: domain::Id,
+    entries: &[domain::TimeEntry],
+    milestones: &[domain::Milestone],
+) -> Option<String> {
+    let mut months: BTreeSet<String> = BTreeSet::new();
+    for entry in entries.iter().filter(|e| e.invoice_id == Some(invoice_id)) {
+        months.insert(domain::local_month_from_unix(entry.start_at));
+    }
+    for ms in milestones.iter().filter(|m| m.invoice_id == Some(invoice_id)) {
+        if let Some(ts) = ms.delivered_at {
+            months.insert(domain::local_month_from_unix(ts));
+        }
+    }
+    format_month_span(&months)
 }
 
 /// Currency label for a time entry: invoiced entries keep their saved invoice
@@ -4674,7 +5906,7 @@ fn row_status_label(entry: &domain::TimeEntry) -> String {
     }
 }
 
-/// Timeline day strip: 06:00–22:00 UTC in 16 hourly cells. Each cell holds the
+/// Timeline day strip: 06:00–22:00 local in 16 hourly cells. Each cell holds the
 /// id of the entry with the most overlap in that hour (running timer included),
 /// so the strip paints time as space and a click resolves to one entry.
 const TIMELINE_START_HOUR: i64 = 6;
@@ -4685,7 +5917,7 @@ fn today_hour_entry_ids(
     running: Option<&domain::TimeEntry>,
     now: i64,
 ) -> Vec<Option<domain::Id>> {
-    let day_start = now - now.rem_euclid(86_400);
+    let day_start = domain::local_day_start_unix(now);
     let mut cells: Vec<Option<domain::Id>> = vec![None; TIMELINE_CELL_HOURS];
     let mut best = vec![0_i64; TIMELINE_CELL_HOURS];
     let mut consider = |id: domain::Id, start: i64, end: i64| {
@@ -4808,15 +6040,13 @@ fn push_segment(
     });
 }
 
-/// Trailing 7 UTC days ending today, with entries clipped to day boundaries
+/// Trailing 7 local days ending today, with entries clipped to day boundaries
 /// and keyed by project for the Overview week chart. The running timer counts
 /// as a live segment clamped at `now`.
 fn trailing_week(entries: &[domain::TimeEntry], now: i64) -> Vec<WeekDay> {
-    let today_start = now - now.rem_euclid(86_400);
-    let first_start = today_start - 6 * 86_400;
     let mut days: Vec<WeekDay> = (0..7)
         .map(|i| WeekDay {
-            day_start: first_start + i * 86_400,
+            day_start: domain::local_day_start_n_days_ago(now, (6 - i) as u64),
             total_seconds: 0,
             segments: Vec::new(),
         })
@@ -4827,7 +6057,7 @@ fn trailing_week(entries: &[domain::TimeEntry], now: i64) -> Vec<WeekDay> {
             continue;
         }
         for day in days.iter_mut() {
-            let day_end = day.day_start + 86_400;
+            let day_end = domain::local_next_day_start_unix(day.day_start);
             let seconds = end.min(day_end) - entry.start_at.max(day.day_start);
             if seconds <= 0 {
                 continue;
@@ -4844,10 +6074,17 @@ fn trailing_week(entries: &[domain::TimeEntry], now: i64) -> Vec<WeekDay> {
     days
 }
 
-/// Narrow weekday label for the week chart columns (S M T W T F S), UTC.
-/// 1970-01-01 (day 0) was a Thursday, index 4 in Sunday-first order.
+/// Narrow weekday label for the week chart columns (S M T W T F S), local.
 fn weekday_letter(day_start: i64) -> &'static str {
     const LETTERS: [&str; 7] = ["S", "M", "T", "W", "T", "F", "S"];
+    // ponytail: chrono for the local weekday; UTC math would be off by the
+    // local day-start offset (and breaks on DST days).
+    if let Some(local) =
+        chrono::Local.timestamp_opt(day_start, 0).single()
+    {
+        use chrono::Datelike;
+        return LETTERS[local.weekday().num_days_from_sunday() as usize];
+    }
     LETTERS[(day_start.div_euclid(86_400) + 4).rem_euclid(7) as usize]
 }
 
@@ -4940,17 +6177,24 @@ fn html_escape(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn invoice_html(document: &storage::InvoiceDocument) -> String {
+fn invoice_html(
+    document: &storage::InvoiceDocument,
+    entries: &[domain::TimeEntry],
+    milestones: &[domain::Milestone],
+) -> String {
     let invoice = &document.invoice;
     let number = invoice
         .number
         .clone()
         .unwrap_or_else(|| format!("Draft {}", invoice.id));
+    let period_html = invoice_period_label(&document.lines, entries, milestones)
+        .map(|p| format!("<p>Period: {}</p>", html_escape(&p)))
+        .unwrap_or_default();
     let mut html = String::from(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Invoice</title><style>body{font:16px system-ui,sans-serif;max-width:900px;margin:48px auto;padding:0 24px;color:#1c1917}header,.meta{display:flex;justify-content:space-between;gap:32px}h1{font-size:34px}table{width:100%;border-collapse:collapse;margin:32px 0}th,td{text-align:left;padding:12px;border-bottom:1px solid #d6d3d1}td:last-child,th:last-child{text-align:right}.total{text-align:right;font-size:22px;font-weight:700}.muted{color:#57534e}.print{margin:24px 0;padding:10px 16px}@media print{.print{display:none}body{margin:0;max-width:none}}</style></head><body>",
     );
     html.push_str(&format!(
-        "<button class=\"print\" onclick=\"window.print()\">Print / Save as PDF</button><header><section><h1>Invoice</h1><div><strong>{}</strong></div><div>{}</div><div>{}</div></section><section><div><strong>{}</strong></div><div>Status: {:?}</div><div>Issued: {}</div><div>Due: {}</div></section></header><hr><h2>Bill to</h2><div><strong>{}</strong></div><div>{}</div><div>{}</div><p>Project: {}</p><table><thead><tr><th>Description</th><th>Time</th><th>Amount</th></tr></thead><tbody>",
+        "<button class=\"print\" onclick=\"window.print()\">Print / Save as PDF</button><header><section><h1>Invoice</h1><div><strong>{}</strong></div><div>{}</div><div>{}</div></section><section><div><strong>{}</strong></div><div>Status: {:?}</div><div>Issued: {}</div><div>Due: {}</div></section></header><hr><h2>Bill to</h2><div><strong>{}</strong></div><div>{}</div><div>{}</div><p>Project: {}</p>{}<table><thead><tr><th>Date</th><th>Description</th><th>Time</th><th>Amount</th></tr></thead><tbody>",
         html_escape(&document.business_name),
         html_escape(&document.business_address),
         html_escape(&document.business_contact),
@@ -4962,14 +6206,19 @@ fn invoice_html(document: &storage::InvoiceDocument) -> String {
         html_escape(&document.client.address),
         html_escape(&document.client.contact),
         html_escape(&document.project.name),
+        period_html,
     ));
     for line in &document.lines {
+        let date = invoice_line_date_info(line.source, entries, milestones)
+            .map(|(d, _)| d)
+            .unwrap_or_else(|| "—".to_string());
         let quantity = line
             .quantity_seconds
             .map(format_duration)
             .unwrap_or_else(|| "—".to_string());
         html.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            html_escape(&date),
             html_escape(&line.description),
             html_escape(&quantity),
             html_escape(&format_money(line.amount_cents, &document.currency))
@@ -5202,7 +6451,7 @@ mod time_ui_tests {
 
     #[test]
     fn day_groups_exclude_running_and_keep_display_order_with_totals() {
-        let midnight = domain::iso_date_to_unix_seconds("2024-03-05").unwrap();
+        let midnight = domain::local_datetime_to_unix("2024-03-05", "00:00").unwrap();
         let projects = vec![hourly_project(1, 10_000)];
         // Display order is `ORDER BY start_at DESC`: newest first.
         let entries = vec![
@@ -5231,7 +6480,7 @@ mod time_ui_tests {
 
     #[test]
     fn day_and_row_amounts_include_invoiced_but_skip_non_billable_and_fixed() {
-        let midnight = domain::iso_date_to_unix_seconds("2024-03-05").unwrap();
+        let midnight = domain::local_datetime_to_unix("2024-03-05", "00:00").unwrap();
         let projects = vec![hourly_project(1, 10_000), fixed_project(2)];
         let billable = stopped_entry(1, 1, midnight, 3_600, true, None);
         let invoiced = stopped_entry(2, 1, midnight + 3_600, 3_600, true, Some(7));
@@ -5270,7 +6519,7 @@ mod time_ui_tests {
 
     #[test]
     fn day_and_billed_totals_group_saved_amounts_by_invoice_currency() {
-        let midnight = domain::iso_date_to_unix_seconds("2024-03-05").unwrap();
+        let midnight = domain::local_datetime_to_unix("2024-03-05", "00:00").unwrap();
         let projects = vec![hourly_project(1, 10_000), fixed_project(2)];
         let invoice_eur_1 = storage::Invoice {
             id: 1,
@@ -5341,7 +6590,7 @@ mod time_ui_tests {
 
     #[test]
     fn overnight_and_sub_minute_time_range_formats_clearly() {
-        let midnight = domain::iso_date_to_unix_seconds("2024-03-05").unwrap();
+        let midnight = domain::local_datetime_to_unix("2024-03-05", "00:00").unwrap();
         assert_eq!(
             format_entry_time_range(midnight + 9 * 3_600, Some(midnight + 10 * 3_600)),
             "09:00–10:00"
@@ -5358,7 +6607,7 @@ mod time_ui_tests {
 
     #[test]
     fn timeline_strip_picks_entry_with_most_overlap_per_hour() {
-        let midnight = domain::iso_date_to_unix_seconds("2024-03-05").unwrap();
+        let midnight = domain::local_datetime_to_unix("2024-03-05", "00:00").unwrap();
         let hour = |h: i64| midnight + h * 3_600;
         let morning = stopped_entry(1, 1, hour(7), 3_600, true, None);
         let split = stopped_entry(2, 1, hour(9) + 1_800, 3_600, true, None);
@@ -5380,7 +6629,7 @@ mod time_ui_tests {
 
     #[test]
     fn continuation_helpers_match_running_task_sum_prior_and_deduplicate_recent() {
-        let midnight = domain::iso_date_to_unix_seconds("2024-03-05").unwrap();
+        let midnight = domain::local_datetime_to_unix("2024-03-05", "00:00").unwrap();
         let mut first = stopped_entry(1, 1, midnight + 3_600, 1_800, true, None);
         first.description = "Design review".to_string();
         let mut second = stopped_entry(2, 1, midnight + 7_200, 3_600, true, None);
@@ -5421,6 +6670,123 @@ mod time_ui_tests {
         let recent = recent_continuable_entries(&entries, 3);
         let recent_ids: Vec<domain::Id> = recent.iter().map(|e| e.id).collect();
         assert_eq!(recent_ids, vec![5, 4, 3]);
+    }
+
+    #[test]
+    fn month_summaries_and_grouping_split_tasks_by_month_with_unbilled_and_billed_totals() {
+        let nov_a = domain::local_datetime_to_unix("2026-11-10", "09:00").unwrap();
+        let nov_b = domain::local_datetime_to_unix("2026-11-28", "14:00").unwrap();
+        let dec_a = domain::local_datetime_to_unix("2026-12-01", "10:00").unwrap();
+
+        let projects = vec![hourly_project(1, 10_000)];
+        let invoices = vec![storage::Invoice {
+            id: 4,
+            client_id: 1,
+            project_id: 1,
+            number: Some("INV-0004".to_string()),
+            status: domain::InvoiceStatus::Sent,
+            issue_date: "2026-12-01".to_string(),
+            due_date: "2026-12-31".to_string(),
+            total_cents: 10_000,
+            currency: "EUR".to_string(),
+        }];
+
+        let mut nov_invoiced = stopped_entry(1, 1, nov_a, 3_600, true, Some(4));
+        nov_invoiced.billed_cents = Some(10_000);
+        let nov_unbilled = stopped_entry(2, 1, nov_b, 1_800, true, None);
+        let mut nov_non_billable = stopped_entry(3, 1, nov_b + 3_600, 900, false, None);
+        nov_non_billable.billable = false;
+        let dec_unbilled = stopped_entry(4, 1, dec_a, 7_200, true, None);
+        let dec_running = running_entry(5, 1, dec_a + 10_800);
+
+        let entries = vec![
+            dec_running,
+            dec_unbilled,
+            nov_non_billable,
+            nov_unbilled,
+            nov_invoiced,
+        ];
+
+        let summaries = summarize_months(&entries, &projects, &invoices, "USD");
+        assert_eq!(summaries.len(), 2);
+        // Newest month first: December, then November.
+        assert_eq!(summaries[0].month, "2026-12");
+        assert_eq!(summaries[0].task_count, 1);
+        assert_eq!(summaries[0].unbilled_count, 1);
+        assert_eq!(summaries[0].invoiced_count, 0);
+        assert_eq!(summaries[0].total_seconds, 7_200);
+        assert_eq!(summaries[0].unbilled_cents, 20_000);
+
+        assert_eq!(summaries[1].month, "2026-11");
+        assert_eq!(summaries[1].task_count, 3);
+        assert_eq!(summaries[1].unbilled_count, 1);
+        assert_eq!(summaries[1].invoiced_count, 1);
+        assert_eq!(summaries[1].total_seconds, 3_600 + 1_800 + 900);
+        assert_eq!(summaries[1].unbilled_seconds, 1_800);
+        assert_eq!(summaries[1].unbilled_cents, 5_000);
+        assert_eq!(summaries[1].billed_seconds, 3_600);
+        assert_eq!(summaries[1].billed_amounts, vec![("EUR".to_string(), 10_000)]);
+
+        let filtered =
+            group_time_entries_by_month(&entries, &projects, &invoices, "USD", Some("2026-11"));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].summary.month, "2026-11");
+        assert_eq!(filtered[0].days.len(), 2);
+        assert_eq!(filtered[0].days[0].0, "2026-11-28");
+        assert_eq!(filtered[0].days[1].0, "2026-11-10");
+    }
+
+    #[test]
+    fn unbilled_preview_and_invoice_period_helpers_match_month_scope() {
+        let project = hourly_project(1, 12_000);
+        let nov_ts = domain::local_datetime_to_unix("2026-11-18", "09:00").unwrap();
+        let dec_ts = domain::local_datetime_to_unix("2026-12-02", "11:00").unwrap();
+
+        let nov_entry = stopped_entry(10, 1, nov_ts, 3_600, true, None);
+        let dec_entry = stopped_entry(11, 1, dec_ts, 1_800, true, None);
+        let invoiced_oct = stopped_entry(
+            12,
+            1,
+            domain::local_datetime_to_unix("2026-10-05", "09:00").unwrap(),
+            3_600,
+            true,
+            Some(99),
+        );
+        let entries = vec![dec_entry.clone(), nov_entry.clone(), invoiced_oct];
+
+        let months = unbilled_months_for_project(&project, &entries, &[]);
+        assert_eq!(
+            months,
+            vec![
+                ("2026-12".to_string(), 1, 1_800, 6_000),
+                ("2026-11".to_string(), 1, 3_600, 12_000),
+            ]
+        );
+        assert_eq!(
+            unbilled_project_summary(&project, &entries, &[], Some("2026-11")),
+            (1, 3_600, 12_000)
+        );
+        assert_eq!(
+            unbilled_project_summary(&project, &entries, &[], None),
+            (2, 5_400, 18_000)
+        );
+
+        let lines_nov =
+            domain::hourly_invoice_lines_for_month(&project, &entries, Some("2026-11")).unwrap();
+        assert_eq!(
+            invoice_period_label(&lines_nov, &entries, &[]),
+            Some("November 2026".to_string())
+        );
+
+        let lines_all = domain::hourly_invoice_lines_for_month(&project, &entries, None).unwrap();
+        assert_eq!(
+            invoice_period_label(&lines_all, &entries, &[]),
+            Some("Nov 2026 – Dec 2026".to_string())
+        );
+        assert_eq!(
+            invoice_line_date_info(domain::LineSource::TimeEntry(10), &entries, &[]),
+            Some(("2026-11-18".to_string(), Some("09:00–10:00".to_string())))
+        );
     }
 }
 
@@ -5721,7 +7087,7 @@ mod shell_tests {
         // The Time page history and summary see both projects.
         assert_eq!(app.all_entries.len(), 2);
 
-        let now = domain::iso_date_to_unix_seconds("2024-03-06").unwrap();
+        let now = domain::local_datetime_to_unix("2024-03-06", "00:00").unwrap();
         let summary = domain::TimeSummary::summarize(&app.all_entries, &app.projects, now).unwrap();
         assert_eq!(summary.unbilled_seconds, 3_600 + 7_200);
         // 1h at 100.00 plus 2h at 200.00.
@@ -5752,7 +7118,7 @@ mod shell_tests {
         app.create_project();
         let project_id = app.selected_project_id.expect("project");
 
-        let start = domain::iso_date_to_unix_seconds("2024-03-04").unwrap() + 9 * 3_600 + 10;
+        let start = domain::local_datetime_to_unix("2024-03-04", "00:00").unwrap() + 9 * 3_600 + 10;
         let id = app
             .store
             .as_ref()
@@ -5809,7 +7175,7 @@ mod shell_tests {
         app.save_project();
         assert!(app.error.is_none(), "{}", error_text(&app));
 
-        let now = domain::iso_date_to_unix_seconds("2024-03-04").unwrap() + 12 * 3_600;
+        let now = domain::local_datetime_to_unix("2024-03-04", "00:00").unwrap() + 12 * 3_600;
         let summary = domain::TimeSummary::summarize(&app.all_entries, &app.projects, now).unwrap();
         assert_eq!(summary.billed_cents, 10_000);
         assert_eq!(row_amount_cents(&app.all_entries[0], &app.projects), Some(10_000));
@@ -5871,7 +7237,7 @@ mod shell_tests {
         assert_eq!(billed, vec![("EUR".to_string(), 10_000)]);
         assert_eq!(format_money_totals(&billed, &app.currency), "EUR 100.00");
 
-        let now = domain::iso_date_to_unix_seconds("2024-03-04").unwrap() + 12 * 3_600;
+        let now = domain::local_datetime_to_unix("2024-03-04", "00:00").unwrap() + 12 * 3_600;
         let summary = domain::TimeSummary::summarize(&app.all_entries, &app.projects, now).unwrap();
         assert_eq!(summary.unbilled_cents, 10_000);
         assert_eq!(format_money(summary.unbilled_cents, &app.currency), "USD 100.00");
@@ -6035,6 +7401,67 @@ mod shell_tests {
         let stopped_count = app.all_entries.iter().filter(|e| !e.is_running()).count();
         assert_eq!(stopped_count, 3);
     }
+
+    #[test]
+    fn shell_creates_monthly_invoice_and_leaves_other_months_unbilled() {
+        let mut app = shell();
+        app.business_name = "Acme Studio".to_string();
+        app.save_settings();
+        app.client_name = "Northwind".to_string();
+        app.save_client();
+        app.project_name = "Website".to_string();
+        app.project_rate = "100.00".to_string();
+        app.create_project();
+        let project_id = app.selected_project_id.expect("project");
+
+        let nov_start = domain::local_datetime_to_unix("2026-11-25", "09:00").unwrap();
+        let dec_start = domain::local_datetime_to_unix("2026-12-01", "10:00").unwrap();
+        let (nov_id, dec_id) = {
+            let store = app.store.as_ref().expect("store");
+            let nov_id = store
+                .add_manual_entry(project_id, "Nov sprint", nov_start, nov_start + 3_600, true)
+                .unwrap();
+            let dec_id = store
+                .add_manual_entry(project_id, "Dec sprint", dec_start, dec_start + 7_200, true)
+                .unwrap();
+            (nov_id, dec_id)
+        };
+        app.refresh();
+
+        app.navigate_to_invoices_for_month(Some("2026-11".to_string()));
+        assert_eq!(app.page, Page::Invoices);
+        assert_eq!(app.invoice_month_filter.as_deref(), Some("2026-11"));
+
+        app.create_invoice();
+        assert!(app.error.is_none(), "{}", error_text(&app));
+        assert_eq!(app.invoices.len(), 1);
+        assert_eq!(app.invoices[0].total_cents, 10_000);
+
+        let nov_entry = app.all_entries.iter().find(|e| e.id == nov_id).unwrap();
+        let dec_entry = app.all_entries.iter().find(|e| e.id == dec_id).unwrap();
+        assert!(nov_entry.is_invoiced());
+        assert!(!dec_entry.is_invoiced());
+
+        let doc = app.invoice_document.as_ref().expect("invoice document");
+        let html = invoice_html(doc, &app.all_entries, &app.all_milestones);
+        assert!(html.contains("2026-11-25"));
+        assert!(html.contains("November 2026"));
+
+        // Creating for December now bills only December's 2 hours.
+        app.invoice_month_filter = Some("2026-12".to_string());
+        app.create_invoice();
+        assert!(app.error.is_none(), "{}", error_text(&app));
+        assert_eq!(app.invoices.len(), 2);
+        let dec_invoice = app
+            .invoices
+            .iter()
+            .find(|inv| inv.total_cents == 20_000)
+            .expect("december invoice");
+        assert_eq!(
+            invoice_period_for_invoice(dec_invoice.id, &app.all_entries, &app.all_milestones),
+            Some("December 2026".to_string())
+        );
+    }
 }
 
 /// Headless tests for the Overview pure helpers: the trailing-week chart
@@ -6160,12 +7587,12 @@ mod overview_tests {
     }
 
     fn unix_day(date: &str) -> i64 {
-        domain::iso_date_to_unix_seconds(date).expect("valid test date")
+        domain::local_datetime_to_unix(date, "00:00").expect("valid test date")
     }
 
     #[test]
-    fn trailing_week_clips_entries_to_utc_days() {
-        // Now: Friday 2024-03-15 12:00 UTC. Window: 2024-03-09 .. 2024-03-15.
+    fn trailing_week_clips_entries_to_local_days() {
+        // Now: Friday 2024-03-15 12:00 local. Window: 2024-03-09 .. 2024-03-15.
         let now = unix_day("2024-03-15") + 12 * 3_600;
         let entries = vec![
             // Crosses midnight: 1h lands on the 14th, 1h on the 15th.
@@ -6214,7 +7641,7 @@ mod overview_tests {
     }
 
     #[test]
-    fn weekday_letter_matches_known_utc_dates() {
+    fn weekday_letter_matches_known_local_dates() {
         // March 2024: the 11th was a Monday, 13th a Wednesday, 16th a Saturday.
         assert_eq!(weekday_letter(unix_day("2024-03-11")), "M");
         assert_eq!(weekday_letter(unix_day("2024-03-13")), "W");
@@ -6640,7 +8067,7 @@ mod ui_click_tests {
         let (shell, mut visual) = open_shell_sized(&mut cx, WINDOW_W, 1280.0);
 
         let now = storage::now_unix();
-        let today_start = now - now.rem_euclid(86_400);
+        let today_start = domain::local_day_start_unix(now);
         let (entry_one_id, entry_two_id, website_id, portal_id) = visual.update(|_, cx| {
             shell.update(cx, |shell, cx| {
                 shell.business_name = "Acme Studio".to_string();
@@ -6660,7 +8087,7 @@ mod ui_click_tests {
                 let portal = shell.selected_project_id.expect("portal");
 
                 let store = shell.store.as_ref().expect("store");
-                // Entry 1 sits at 09:00–10:00 UTC today (timeline cell index 3 = 09:00).
+                // Entry 1 sits at 09:00–10:00 local today (timeline cell index 3 = 09:00).
                 let e1 = store
                     .add_manual_entry(
                         website,
@@ -6670,12 +8097,13 @@ mod ui_click_tests {
                         true,
                     )
                     .unwrap();
+                let yesterday_start = domain::local_day_start_n_days_ago(now, 1);
                 let e2 = store
                     .add_manual_entry(
                         portal,
                         "API auth review",
-                        today_start - 86_400 + 14 * 3_600,
-                        today_start - 86_400 + 15 * 3_600,
+                        yesterday_start + 14 * 3_600,
+                        yesterday_start + 15 * 3_600,
                         false,
                     )
                     .unwrap();
@@ -6757,10 +8185,10 @@ mod ui_click_tests {
         click(&mut visual, f32::from(stop_b.center().x), f32::from(stop_b.center().y));
         assert!(visual.update(|_, cx| shell.read(cx).running_timer.is_none()));
 
-        let recent1_b = visual
-            .debug_bounds("time-recent-continue-1")
-            .expect("recent continue 1 bounds");
-        click(&mut visual, f32::from(recent1_b.center().x), f32::from(recent1_b.center().y));
+        let recent3_b = visual
+            .debug_bounds("time-recent-continue-3")
+            .expect("recent continue 3 bounds");
+        click(&mut visual, f32::from(recent3_b.center().x), f32::from(recent3_b.center().y));
         let running = visual.update(|_, cx| shell.read(cx).running_timer.clone()).expect("restarted from recent");
         assert_eq!(running.project_id, website_id);
         assert_eq!(running.description, "Design homepage layout and navigation hierarchy with long description");
@@ -6783,7 +8211,11 @@ mod ui_click_tests {
         let running = visual.update(|_, cx| shell.read(cx).running_timer.clone()).expect("restarted from strip");
         assert_eq!(running.project_id, website_id);
 
-        // 5) Click Edit on entry 1 in History -> opens inline editor right under entry 1.
+        // 5) Scroll if needed and click Edit on entry 1 in History -> opens inline editor right under entry 1.
+        let edit1_b = visual.debug_bounds("time-entry-edit-1").expect("edit 1 bounds");
+        if f32::from(edit1_b.bottom()) > 1270.0 {
+            scroll_content(&mut visual, 12);
+        }
         let edit1_b = visual.debug_bounds("time-entry-edit-1").expect("edit 1 bounds");
         click(&mut visual, f32::from(edit1_b.center().x), f32::from(edit1_b.center().y));
         let inline_b = visual.debug_bounds("time-inline-edit").expect("inline edit panel");
@@ -6792,6 +8224,156 @@ mod ui_click_tests {
             f32::from(inline_b.top()) >= f32::from(row1_b.bottom()) - 1.0,
             "inline editor must open directly below row 1"
         );
+    }
+
+    #[test]
+    fn time_and_invoices_month_filtering_and_monthly_invoicing_work_via_clicks() {
+        let mut cx = TestAppContext::single();
+        let (shell, mut visual) = open_shell_sized(&mut cx, WINDOW_W, 1440.0);
+
+        let nov_start = domain::local_datetime_to_unix("2026-11-20", "09:00").unwrap();
+        let dec_start = domain::local_datetime_to_unix("2026-12-02", "10:00").unwrap();
+        let (nov_id, dec_id) = visual.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.business_name = "Acme Studio".to_string();
+                shell.save_settings();
+                shell.client_name = "Northwind".to_string();
+                shell.save_client();
+                shell.project_name = "Website".to_string();
+                shell.project_rate = "120.00".to_string();
+                shell.create_project();
+                let website = shell.selected_project_id.expect("website");
+
+                let store = shell.store.as_ref().expect("store");
+                let nov_id = store
+                    .add_manual_entry(
+                        website,
+                        "November architecture",
+                        nov_start,
+                        nov_start + 3_600,
+                        true,
+                    )
+                    .unwrap();
+                let dec_id = store
+                    .add_manual_entry(
+                        website,
+                        "December polish",
+                        dec_start,
+                        dec_start + 1_800,
+                        true,
+                    )
+                    .unwrap();
+                shell.navigate_to(Page::Time);
+                shell.refresh();
+                cx.notify();
+                (nov_id, dec_id)
+            })
+        });
+        visual.run_until_parked();
+        assert_eq!(nov_id, 1);
+        assert_eq!(dec_id, 2);
+
+        // Both month sections and month filter pills render on Time tracking,
+        // with December above November.
+        let dec_header_before = visual
+            .debug_bounds("time-month-header-2026-12")
+            .expect("dec header before filter");
+        let nov_header_before = visual
+            .debug_bounds("time-month-header-2026-11")
+            .expect("nov header before filter");
+        assert!(f32::from(dec_header_before.origin.y) < f32::from(nov_header_before.origin.y));
+        assert!(visual.debug_bounds("time-month-pill-all").is_some());
+        assert!(visual.debug_bounds("time-month-pill-2026-12").is_some());
+        let nov_pill = visual
+            .debug_bounds("time-month-pill-2026-11")
+            .expect("nov pill bounds");
+
+        // Filter Time History to November 2026 via click -> November moves up to the top of History.
+        click(&mut visual, f32::from(nov_pill.center().x), f32::from(nov_pill.center().y));
+        visual.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.time_month_filter.as_deref(), Some("2026-11"));
+            let visible = group_time_entries_by_month(
+                &s.all_entries,
+                &s.projects,
+                &s.invoices,
+                &s.currency,
+                s.time_month_filter.as_deref(),
+            );
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0].summary.month, "2026-11");
+        });
+        assert!(visual.debug_bounds("time-selected-month-summary").is_some());
+        let nov_header_after = visual
+            .debug_bounds("time-month-header-2026-11")
+            .expect("nov header after filter");
+        assert!(
+            f32::from(nov_header_after.origin.y) < f32::from(nov_header_before.origin.y),
+            "filtering to Nov 2026 must collapse Dec 2026 above it and move Nov up ({nov_header_after:?} vs {nov_header_before:?})"
+        );
+        assert!(visual.debug_bounds("time-entry-row-1").is_some());
+
+        // Click "Invoice Nov 2026 →" inside the November banner -> opens Invoices scoped to Nov 2026.
+        let inv_nov_btn = visual
+            .debug_bounds("time-invoice-month-2026-11")
+            .expect("invoice nov button bounds");
+        click(
+            &mut visual,
+            f32::from(inv_nov_btn.center().x),
+            f32::from(inv_nov_btn.center().y),
+        );
+        assert_eq!(state(&mut visual, &shell).0, Page::Invoices);
+        assert_eq!(
+            visual.update(|_, cx| shell.read(cx).invoice_month_filter.clone()),
+            Some("2026-11".to_string())
+        );
+
+        // Live preview shows only November's task, not December's.
+        assert!(visual.debug_bounds("invoices-preview-entry-1").is_some());
+        assert!(visual.debug_bounds("invoices-preview-entry-2").is_none());
+
+        // Create November draft via click; December stays unbilled.
+        let create_btn = visual
+            .debug_bounds("invoices-create-draft-btn")
+            .expect("create draft button");
+        click(
+            &mut visual,
+            f32::from(create_btn.center().x),
+            f32::from(create_btn.center().y),
+        );
+        visual.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.error, None);
+            assert_eq!(s.invoices.len(), 1);
+            assert_eq!(s.invoices[0].total_cents, 12_000);
+            assert!(s.all_entries.iter().find(|e| e.id == nov_id).unwrap().is_invoiced());
+            assert!(!s.all_entries.iter().find(|e| e.id == dec_id).unwrap().is_invoiced());
+        });
+
+        // Switch billing period on Invoices to December 2026 -> December's task previews and drafts.
+        let dec_pill = visual
+            .debug_bounds("invoice-month-pill-2026-12")
+            .expect("dec invoice pill");
+        click(
+            &mut visual,
+            f32::from(dec_pill.center().x),
+            f32::from(dec_pill.center().y),
+        );
+        assert!(visual.debug_bounds("invoices-preview-entry-2").is_some());
+        let create_btn = visual
+            .debug_bounds("invoices-create-draft-btn")
+            .expect("create draft button");
+        click(
+            &mut visual,
+            f32::from(create_btn.center().x),
+            f32::from(create_btn.center().y),
+        );
+        visual.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.error, None);
+            assert_eq!(s.invoices.len(), 2);
+            assert!(s.all_entries.iter().find(|e| e.id == dec_id).unwrap().is_invoiced());
+        });
     }
 
 }

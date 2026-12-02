@@ -1,4 +1,4 @@
-use gpui::{Div, FontWeight, div, px, rgb, rgba, svg};
+use gpui::{Div, ElementId, FontWeight, Stateful, div, px, rgb, rgba, svg};
 use gpui::prelude::*;
 
 // Pockets design tokens (dark sidebar kept)
@@ -385,6 +385,39 @@ pub fn pill(bg: u32, fg: u32) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap()
         .flex_shrink_0()
+}
+
+pub fn filter_chip(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py(px(5.))
+        .rounded_md()
+        .cursor_pointer()
+        .border_1()
+        .border_color(rgb(if selected { PRIMARY } else { CARD_BORDER }))
+        .bg(rgb(if selected { PRIMARY } else { INPUT_BG_IDLE }))
+        .text_size(px(12.))
+        .font_weight(if selected {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(rgb(if selected { 0xffffff } else { INK }))
+        .hover(move |s| {
+            if selected {
+                s.bg(rgb(PRIMARY_HOVER))
+            } else {
+                s.bg(rgb(HOVER_ROW))
+            }
+        })
+        .active(move |s| {
+            if selected {
+                s.bg(rgb(PRIMARY_PRESS))
+            } else {
+                s.bg(rgb(SECONDARY_PRESS))
+            }
+        })
 }
 
 pub fn project_dot(id: i64, size: f32) -> Div {

@@ -578,7 +578,7 @@ impl Store {
                        AND l.source_kind = 'time_entry'
                        AND l.source_id = t.id) AS billed_cents
              FROM time_entries t
-             ORDER BY t.start_at DESC",
+             ORDER BY t.start_at DESC, t.id DESC",
         )?;
         let rows = stmt.query_map([], row_to_entry)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -681,10 +681,19 @@ impl Store {
 
     // ----- invoices -----
 
-    /// Creates a draft invoice from the project's unbilled work and marks those
-    /// sources as invoiced. All of it happens in one immediate transaction, so a
-    /// source cannot be billed twice.
-    pub fn create_invoice(&mut self, project_id: Id, issue_date: &str) -> Result<Id> {
+    /// Creates a draft invoice from the project's unbilled work (optionally scoped
+    /// to a single local `YYYY-MM` calendar month) and marks those sources as
+    /// invoiced. All of it happens in one immediate transaction, so a source
+    /// cannot be billed twice.
+    pub fn create_invoice_for_month(
+        &mut self,
+        project_id: Id,
+        issue_date: &str,
+        month: Option<&str>,
+    ) -> Result<Id> {
+        if let Some(month) = month {
+            domain::validate_month(month)?;
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -728,11 +737,11 @@ impl Store {
         let lines = match project.billing {
             BillingType::Hourly => {
                 let entries = unbilled_entries(&tx, project_id)?;
-                domain::hourly_invoice_lines(&project, &entries)?
+                domain::hourly_invoice_lines_for_month(&project, &entries, month)?
             }
             BillingType::FixedPrice => {
                 let milestones = unbilled_milestones(&tx, project_id)?;
-                domain::milestone_invoice_lines(&project, &milestones)?
+                domain::milestone_invoice_lines_for_month(&project, &milestones, month)?
             }
         };
         let total = domain::invoice_total(&lines)?;
@@ -804,6 +813,13 @@ impl Store {
 
         tx.commit()?;
         Ok(invoice_id)
+    }
+
+    /// Creates a draft invoice from all unbilled work on the project.
+    /// Kept for convenience and tests; the shell invokes `create_invoice_for_month`.
+    #[allow(dead_code)]
+    pub fn create_invoice(&mut self, project_id: Id, issue_date: &str) -> Result<Id> {
+        self.create_invoice_for_month(project_id, issue_date, None)
     }
 
     /// Sets the client's default payment terms in days. Applies to invoices
@@ -1842,5 +1858,45 @@ mod tests {
             other => panic!("expected Started, got {other:?}"),
         }
         assert!(store.get_entry(invoiced_id).unwrap().is_invoiced());
+    }
+
+    #[test]
+    fn create_invoice_for_month_bills_only_that_month_and_leaves_other_months_unbilled() {
+        let (mut store, project) = hourly_fixture();
+        let nov_start = domain::local_datetime_to_unix("2026-11-28", "09:00").unwrap();
+        let dec_start = domain::local_datetime_to_unix("2026-12-01", "10:00").unwrap();
+
+        let nov_id = store
+            .add_manual_entry(project, "November work", nov_start, nov_start + HOUR, true)
+            .unwrap();
+        let dec_id = store
+            .add_manual_entry(
+                project,
+                "December work",
+                dec_start,
+                dec_start + 2 * HOUR,
+                true,
+            )
+            .unwrap();
+
+        let nov_invoice = store
+            .create_invoice_for_month(project, "2026-12-02", Some("2026-11"))
+            .unwrap();
+        assert_eq!(store.get_invoice(nov_invoice).unwrap().total_cents, 10_000);
+        assert!(store.get_entry(nov_id).unwrap().is_invoiced());
+        assert!(!store.get_entry(dec_id).unwrap().is_invoiced());
+
+        // Second attempt for November has nothing left to invoice.
+        assert!(matches!(
+            store.create_invoice_for_month(project, "2026-12-02", Some("2026-11")),
+            Err(StorageError::Domain(DomainError::NothingToInvoice))
+        ));
+
+        // December work remains billable on its own monthly invoice.
+        let dec_invoice = store
+            .create_invoice_for_month(project, "2026-12-31", Some("2026-12"))
+            .unwrap();
+        assert_eq!(store.get_invoice(dec_invoice).unwrap().total_cents, 20_000);
+        assert!(store.get_entry(dec_id).unwrap().is_invoiced());
     }
 }

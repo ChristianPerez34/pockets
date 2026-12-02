@@ -4,6 +4,8 @@
 
 use std::fmt;
 
+use chrono::{Datelike, Local, TimeZone, Timelike};
+
 pub type Id = i64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +55,8 @@ pub enum DomainError {
     MilestoneLocked(Id),
     /// A date was not `YYYY-MM-DD`.
     InvalidDate(String),
+    /// A month was not `YYYY-MM`.
+    InvalidMonth(String),
 }
 
 impl fmt::Display for DomainError {
@@ -77,6 +81,7 @@ impl fmt::Display for DomainError {
                 )
             }
             Self::InvalidDate(s) => write!(f, "not a YYYY-MM-DD date: {s}"),
+            Self::InvalidMonth(s) => write!(f, "not a YYYY-MM month: {s}"),
         }
     }
 }
@@ -204,12 +209,17 @@ pub fn elapsed_seconds(start_at: i64, end_at: i64) -> Result<i64, DomainError> {
 }
 
 /// Lines for an hourly project: one per stopped, billable, uninvoiced entry.
-/// Running entries are skipped because their length is not known yet.
-pub fn hourly_invoice_lines(
+/// When `month` is `Some("YYYY-MM")`, only entries whose local start month matches
+/// are included. Running entries are skipped because their length is not known yet.
+pub fn hourly_invoice_lines_for_month(
     project: &Project,
     entries: &[TimeEntry],
+    month: Option<&str>,
 ) -> Result<Vec<InvoiceLine>, DomainError> {
     require_billing(project, BillingType::Hourly)?;
+    if let Some(month) = month {
+        validate_month(month)?;
+    }
 
     let mut lines = Vec::new();
     for entry in entries {
@@ -217,6 +227,11 @@ pub fn hourly_invoice_lines(
             || !entry.billable
             || entry.is_invoiced()
             || entry.is_running()
+        {
+            continue;
+        }
+        if let Some(month) = month
+            && local_month_from_unix(entry.start_at) != month
         {
             continue;
         }
@@ -236,17 +251,40 @@ pub fn hourly_invoice_lines(
     }
 }
 
+/// Lines for an hourly project across all unbilled entries.
+/// Kept for domain callers and unit tests; the app invokes `hourly_invoice_lines_for_month`.
+#[allow(dead_code)]
+pub fn hourly_invoice_lines(
+    project: &Project,
+    entries: &[TimeEntry],
+) -> Result<Vec<InvoiceLine>, DomainError> {
+    hourly_invoice_lines_for_month(project, entries, None)
+}
+
 /// Lines for a fixed-price project: one per delivered, uninvoiced milestone.
-/// Undelivered milestones are skipped, so they cannot be invoiced yet.
-pub fn milestone_invoice_lines(
+/// When `month` is `Some("YYYY-MM")`, only milestones delivered in that local
+/// calendar month are included. Undelivered milestones are skipped.
+pub fn milestone_invoice_lines_for_month(
     project: &Project,
     milestones: &[Milestone],
+    month: Option<&str>,
 ) -> Result<Vec<InvoiceLine>, DomainError> {
     require_billing(project, BillingType::FixedPrice)?;
+    if let Some(month) = month {
+        validate_month(month)?;
+    }
 
     let lines: Vec<InvoiceLine> = milestones
         .iter()
-        .filter(|m| m.project_id == project.id && m.is_delivered() && !m.is_invoiced())
+        .filter(|m| {
+            m.project_id == project.id
+                && m.is_delivered()
+                && !m.is_invoiced()
+                && month.is_none_or(|target| {
+                    m.delivered_at
+                        .is_some_and(|ts| local_month_from_unix(ts) == target)
+                })
+        })
         .map(|m| InvoiceLine {
             source: LineSource::Milestone(m.id),
             description: m.name.clone(),
@@ -260,6 +298,16 @@ pub fn milestone_invoice_lines(
     } else {
         Ok(lines)
     }
+}
+
+/// Lines for a fixed-price project across all delivered, uninvoiced milestones.
+/// Kept for domain callers and unit tests; the app invokes `milestone_invoice_lines_for_month`.
+#[allow(dead_code)]
+pub fn milestone_invoice_lines(
+    project: &Project,
+    milestones: &[Milestone],
+) -> Result<Vec<InvoiceLine>, DomainError> {
+    milestone_invoice_lines_for_month(project, milestones, None)
 }
 
 /// Sum of line amounts, with overflow checking.
@@ -295,10 +343,203 @@ pub fn iso_date_from_unix(secs: i64) -> String {
 }
 
 /// Converts a valid `YYYY-MM-DD` date to UTC Unix seconds at midnight.
+/// Kept for UTC fixtures; production display uses the local variant below.
+#[allow(dead_code)]
 pub fn iso_date_to_unix_seconds(date: &str) -> Result<i64, DomainError> {
     days_from_civil(date)?
         .checked_mul(86_400)
         .ok_or(DomainError::Overflow)
+}
+
+/// Date for a Unix timestamp as `YYYY-MM-DD` in the system local timezone.
+/// Storage stays UTC; this is display only.
+pub fn local_date_from_unix(secs: i64) -> String {
+    if let Some(local) = Local.timestamp_opt(secs, 0).single() {
+        format!(
+            "{:04}-{:02}-{:02}",
+            local.year(),
+            local.month(),
+            local.day()
+        )
+    } else {
+        // ponytail: out-of-range for chrono (far future/past) falls back to UTC.
+        iso_date_from_unix(secs)
+    }
+}
+
+/// Calendar month for a Unix timestamp as `YYYY-MM` in the system local timezone.
+pub fn local_month_from_unix(secs: i64) -> String {
+    if let Some(local) = Local.timestamp_opt(secs, 0).single() {
+        format!("{:04}-{:02}", local.year(), local.month())
+    } else {
+        iso_date_from_unix(secs)[..7].to_string()
+    }
+}
+
+/// Validates a `YYYY-MM` month string.
+pub fn validate_month(month: &str) -> Result<(), DomainError> {
+    let bytes = month.as_bytes();
+    if bytes.len() != 7
+        || bytes[4] != b'-'
+        || !bytes[0..4].iter().all(|byte| byte.is_ascii_digit())
+        || !bytes[5..7].iter().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(DomainError::InvalidMonth(month.to_string()));
+    }
+    let m: u32 = month[5..7]
+        .parse()
+        .map_err(|_| DomainError::InvalidMonth(month.to_string()))?;
+    if !(1..=12).contains(&m) {
+        return Err(DomainError::InvalidMonth(month.to_string()));
+    }
+    Ok(())
+}
+
+/// Formats a `YYYY-MM` key as `"Nov 2026"` (`short = true`) or `"November 2026"`.
+/// Falls back to `month` unchanged if not `YYYY-MM`.
+pub fn format_month_label(month: &str, short: bool) -> String {
+    const SHORT_MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const LONG_MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    if validate_month(month).is_err() {
+        return month.to_string();
+    }
+    let month_idx = month[5..7].parse::<usize>().unwrap_or(1).saturating_sub(1);
+    let name = if short {
+        SHORT_MONTHS[month_idx]
+    } else {
+        LONG_MONTHS[month_idx]
+    };
+    format!("{name} {}", &month[0..4])
+}
+
+/// Start of the local calendar day containing `secs`, as UTC Unix seconds.
+/// Falls back to UTC midnight when the local conversion fails.
+pub fn local_day_start_unix(secs: i64) -> i64 {
+    if let Some(local) = Local.timestamp_opt(secs, 0).single() {
+        let midnight = local.date_naive().and_hms_opt(0, 0, 0).expect("midnight exists");
+        if let Some(start) = Local.from_local_datetime(&midnight).earliest() {
+            return start.timestamp();
+        }
+        // Gap (midnight skipped by a DST jump): shift forward until valid.
+        // ponytail: linear scan, at most a day, only on exotic zones.
+        let mut probe = midnight;
+        for _ in 0..25 {
+            probe += chrono::Duration::hours(1);
+            if let Some(start) = Local.from_local_datetime(&probe).earliest() {
+                return start.timestamp();
+            }
+        }
+    }
+    secs.div_euclid(86_400) * 86_400
+}
+
+/// Start of the local day after `day_start` (handles 23/25h DST days).
+pub fn local_next_day_start_unix(day_start: i64) -> i64 {
+    if let Some(local) = Local.timestamp_opt(day_start, 0).single() {
+        let next = (local.date_naive() + chrono::Days::new(1))
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight exists");
+        if let Some(start) = Local.from_local_datetime(&next).earliest() {
+            return start.timestamp();
+        }
+    }
+    day_start.saturating_add(86_400)
+}
+
+/// Start of the local day `days_back` days before the day containing `now`.
+pub fn local_day_start_n_days_ago(now: i64, days_back: u64) -> i64 {
+    if let Some(local) = Local.timestamp_opt(now, 0).single() {
+        let target = (local.date_naive() - chrono::Days::new(days_back))
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight exists");
+        if let Some(start) = Local.from_local_datetime(&target).earliest() {
+            return start.timestamp();
+        }
+    }
+    local_day_start_unix(now).saturating_sub(days_back as i64 * 86_400)
+}
+
+/// Time as `HH:MM` in the system local timezone. Storage stays UTC.
+pub fn format_local_hm(secs: i64) -> String {
+    if let Some(local) = Local.timestamp_opt(secs, 0).single() {
+        format!("{:02}:{:02}", local.hour(), local.minute())
+    } else {
+        let s = secs.rem_euclid(86_400);
+        format!("{:02}:{:02}", s / 3_600, (s % 3_600) / 60)
+    }
+}
+
+/// Time for editing as `HH:MM` (or `HH:MM:SS` when seconds are non-zero),
+/// in the system local timezone.
+pub fn format_local_edit_time(secs: i64) -> String {
+    if let Some(local) = Local.timestamp_opt(secs, 0).single() {
+        if local.second() == 0 {
+            format!("{:02}:{:02}", local.hour(), local.minute())
+        } else {
+            format!(
+                "{:02}:{:02}:{:02}",
+                local.hour(),
+                local.minute(),
+                local.second()
+            )
+        }
+    } else {
+        let hm = format_local_hm(secs);
+        let s = secs.rem_euclid(60);
+        if s == 0 {
+            hm
+        } else {
+            format!("{hm}:{s:02}")
+        }
+    }
+}
+
+/// Converts a `YYYY-MM-DD` date plus `HH:MM`/`HH:MM:SS` in the system local
+/// timezone to UTC Unix seconds for storage.
+pub fn local_datetime_to_unix(date: &str, time: &str) -> Result<i64, DomainError> {
+    let bad_date = || DomainError::InvalidDate(date.to_string());
+    let bad_time = || DomainError::InvalidDate(format!("{date} {time}"));
+    days_from_civil(date)?;
+    let parts: Vec<i64> = time
+        .trim()
+        .split(':')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .map_err(|_| bad_time())?;
+    let (hour, minute, second) = match parts.as_slice() {
+        [h, m] => (*h, *m, 0),
+        [h, m, s] => (*h, *m, *s),
+        _ => return Err(bad_time()),
+    };
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
+        return Err(bad_time());
+    }
+    let year: i32 = date[0..4].parse().map_err(|_| bad_date())?;
+    let month: u32 = date[5..7].parse().map_err(|_| bad_date())?;
+    let day: u32 = date[8..10].parse().map_err(|_| bad_date())?;
+    let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)
+        .and_then(|d| d.and_hms_opt(hour as u32, minute as u32, second as u32))
+        .ok_or_else(bad_date)?;
+    Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|dt| dt.timestamp())
+        .ok_or_else(bad_time)
 }
 
 /// Adds `days` to a valid `YYYY-MM-DD` date and returns the result in the same format.
@@ -378,8 +619,8 @@ fn require_billing(project: &Project, expected: BillingType) -> Result<(), Domai
 /// Cross-project totals behind the Time page header: what was tracked today,
 /// what was tracked in the last 7 days, and lifetime unbilled work.
 ///
-/// `now` is Unix seconds (UTC). Days are UTC calendar days, so the summary
-/// matches the UTC timestamps shown in the UI.
+/// `now` is Unix seconds (UTC storage). Days are system-local calendar days,
+/// so the summary matches the local timestamps shown in the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TimeSummary {
     pub today_seconds: i64,
@@ -396,15 +637,12 @@ impl TimeSummary {
         projects: &[Project],
         now: i64,
     ) -> Result<Self, DomainError> {
-        let today_start = now
-            .checked_sub(now.rem_euclid(86_400))
-            .ok_or(DomainError::Overflow)?;
-        let today_end = today_start
-            .checked_add(86_400)
-            .ok_or(DomainError::Overflow)?;
-        let week_start = today_start
-            .checked_sub(6 * 86_400)
-            .ok_or(DomainError::Overflow)?;
+        let today_start = local_day_start_unix(now);
+        let today_end = local_next_day_start_unix(today_start);
+        if today_end <= today_start {
+            return Err(DomainError::Overflow);
+        }
+        let week_start = local_day_start_n_days_ago(now, 6);
         let mut summary = Self::default();
         for entry in entries {
             let end_at = match entry.end_at {
@@ -664,6 +902,22 @@ mod tests {
     }
 
     #[test]
+    fn local_day_bounds_contain_their_timestamp_and_round_trip() {
+        // Timezone-independent properties: the local day containing `now`
+        // starts at or before `now` and the next day starts after `now`.
+        for now in [0, 1_793_491_200, 1_704_067_200 + 9 * 3_600, 1_704_067_200 + 23 * 3_600] {
+            let start = local_day_start_unix(now);
+            let end = local_next_day_start_unix(start);
+            assert!(start <= now && now < end, "now={now} start={start} end={end}");
+            assert!(end - start == 82_800 || end - start == 86_400 || end - start == 90_000);
+            // Local midnight round-trips through the date + time parser.
+            let date = local_date_from_unix(now);
+            let midnight = local_datetime_to_unix(&date, "00:00").unwrap();
+            assert_eq!(midnight, local_day_start_unix(now));
+        }
+    }
+
+    #[test]
     fn overdue_only_when_sent_and_past_due() {
         use InvoiceStatus::*;
         assert!(is_overdue(Sent, "2026-10-31", "2026-11-01"));
@@ -745,7 +999,7 @@ mod tests {
 
     #[test]
     fn time_summary_groups_today_week_and_unbilled_amount() {
-        let midnight = iso_date_to_unix_seconds("2024-03-04").unwrap();
+        let midnight = local_datetime_to_unix("2024-03-04", "00:00").unwrap();
         let now = midnight + 9 * 3_600;
         let projects = vec![project(BillingType::Hourly, 10_000)];
         let mut unbilled_today = entry(1, now - 3_600, Some(now));
@@ -776,7 +1030,7 @@ mod tests {
 
     #[test]
     fn time_summary_skips_non_billable_and_fixed_price() {
-        let midnight = iso_date_to_unix_seconds("2024-03-04").unwrap();
+        let midnight = local_datetime_to_unix("2024-03-04", "00:00").unwrap();
         let now = midnight + 9 * 3_600;
         let mut fixed = project(BillingType::FixedPrice, 0);
         fixed.id = 2;
@@ -798,7 +1052,7 @@ mod tests {
 
     #[test]
     fn time_summary_splits_midnight_crossing_and_uses_snapshotted_billed_cents() {
-        let midnight = iso_date_to_unix_seconds("2024-03-04").unwrap();
+        let midnight = local_datetime_to_unix("2024-03-04", "00:00").unwrap();
         let now = midnight + 1_800; // 00:30 today
         // Project rate updated to 200.00/hr after invoice was created at 100.00/hr.
         let projects = vec![project(BillingType::Hourly, 20_000)];
@@ -809,7 +1063,8 @@ mod tests {
         let running_overnight = entry(2, midnight - 1_800, None);
 
         // Stopped entry crossing week_start boundary: 30m before week_start, 30m inside.
-        let week_start = iso_date_to_unix_seconds(&add_days("2024-03-04", -6).unwrap()).unwrap();
+        // ponytail: local week start (6 local days before today), not UTC midnight.
+        let week_start = local_day_start_n_days_ago(now, 6);
         let week_crossing = entry(3, week_start - 1_800, Some(week_start + 1_800));
 
         let summary = TimeSummary::summarize(
@@ -822,5 +1077,73 @@ mod tests {
         assert_eq!(summary.week_seconds, 3_600 + 3_600 + 1_800);
         assert_eq!(summary.billed_seconds, 3_600);
         assert_eq!(summary.billed_cents, 10_000);
+    }
+
+    #[test]
+    fn month_helpers_validate_extract_and_format() {
+        assert!(validate_month("2026-01").is_ok());
+        assert!(validate_month("2026-12").is_ok());
+        assert_eq!(
+            validate_month("2026-00"),
+            Err(DomainError::InvalidMonth("2026-00".into()))
+        );
+        assert_eq!(
+            validate_month("2026-13"),
+            Err(DomainError::InvalidMonth("2026-13".into()))
+        );
+        assert_eq!(
+            validate_month("2026-11-01"),
+            Err(DomainError::InvalidMonth("2026-11-01".into()))
+        );
+        let nov_ts = local_datetime_to_unix("2026-11-15", "10:00").unwrap();
+        assert_eq!(local_month_from_unix(nov_ts), "2026-11");
+        assert_eq!(format_month_label("2026-11", true), "Nov 2026");
+        assert_eq!(format_month_label("2026-11", false), "November 2026");
+    }
+
+    #[test]
+    fn hourly_and_milestone_lines_filter_by_month() {
+        let nov_start = local_datetime_to_unix("2026-11-30", "09:00").unwrap();
+        let dec_start = local_datetime_to_unix("2026-12-01", "09:00").unwrap();
+        let hourly = project(BillingType::Hourly, 10_000);
+        let entries = vec![
+            entry(1, nov_start, Some(nov_start + 3_600)),
+            entry(2, dec_start, Some(dec_start + 1_800)),
+        ];
+        let nov_lines = hourly_invoice_lines_for_month(&hourly, &entries, Some("2026-11")).unwrap();
+        assert_eq!(nov_lines.len(), 1);
+        assert_eq!(nov_lines[0].source, LineSource::TimeEntry(1));
+        assert_eq!(
+            hourly_invoice_lines_for_month(&hourly, &entries, Some("2026-10")),
+            Err(DomainError::NothingToInvoice)
+        );
+        assert_eq!(
+            hourly_invoice_lines_for_month(&hourly, &entries, Some("bad")),
+            Err(DomainError::InvalidMonth("bad".into()))
+        );
+
+        let fixed = project(BillingType::FixedPrice, 0);
+        let milestones = vec![
+            Milestone {
+                id: 10,
+                project_id: 1,
+                name: "Nov phase".into(),
+                amount_cents: 50_000,
+                invoice_id: None,
+                delivered_at: Some(nov_start),
+            },
+            Milestone {
+                id: 11,
+                project_id: 1,
+                name: "Dec phase".into(),
+                amount_cents: 70_000,
+                invoice_id: None,
+                delivered_at: Some(dec_start),
+            },
+        ];
+        let dec_ms =
+            milestone_invoice_lines_for_month(&fixed, &milestones, Some("2026-12")).unwrap();
+        assert_eq!(dec_ms.len(), 1);
+        assert_eq!(dec_ms[0].source, LineSource::Milestone(11));
     }
 }
