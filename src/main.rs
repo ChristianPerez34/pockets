@@ -510,7 +510,7 @@ impl Shell {
             } else {
                 rgb(0x7d8d87)
             })
-            .child(text)
+            .child(div().truncate().child(text))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -521,7 +521,11 @@ impl Shell {
                 }),
             );
         let mut controls = div().flex().gap_2().child(input);
-        if has_value {
+        let compact_datetime = matches!(
+            field,
+            Field::ManualDate | Field::ManualStart | Field::ManualEndDate | Field::ManualEnd
+        );
+        if has_value && !compact_datetime {
             controls = controls.child(
                 ui::chip_clear()
                     .id(("field-clear", field as usize))
@@ -1084,6 +1088,67 @@ impl Shell {
                 self.refresh();
                 self.error = None;
                 self.status = Some("Timer stopped and time saved.".to_string());
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn continue_from_entry(&mut self, entry_id: domain::Id) {
+        let source_project_id = self
+            .all_entries
+            .iter()
+            .find(|entry| entry.id == entry_id)
+            .map(|entry| entry.project_id);
+        let result = match self.store.as_mut() {
+            Some(store) => store.continue_from_entry(entry_id, storage::now_unix()),
+            None => {
+                self.error = Some(self.db_status.clone());
+                return;
+            }
+        };
+        match result {
+            Ok(storage::ContinueOutcome::Started {
+                stopped_previous, ..
+            }) => {
+                if let Some(project_id) = source_project_id {
+                    self.selected_project_id = Some(project_id);
+                    self.selected_client_id = self
+                        .projects
+                        .iter()
+                        .find(|project| project.id == project_id)
+                        .map(|project| project.client_id);
+                }
+                self.timer_description.clear();
+                self.active_field = None;
+                self.refresh();
+                if let Some(timer) = &self.running_timer {
+                    self.selected_project_id = Some(timer.project_id);
+                    self.selected_client_id = self
+                        .projects
+                        .iter()
+                        .find(|project| project.id == timer.project_id)
+                        .map(|project| project.client_id);
+                }
+                self.error = None;
+                let task_label = self
+                    .running_timer
+                    .as_ref()
+                    .map(|timer| display_description(&timer.description).to_string())
+                    .unwrap_or_else(|| "task".to_string());
+                self.status = Some(match stopped_previous {
+                    Some(previous) => format!(
+                        "Stopped \"{}\" and continued \"{task_label}\".",
+                        display_description(&previous.description)
+                    ),
+                    None => format!("Continued timer for \"{task_label}\"."),
+                });
+            }
+            Ok(storage::ContinueOutcome::AlreadyRunning(running)) => {
+                self.error = None;
+                self.status = Some(format!(
+                    "Timer is already running for \"{}\".",
+                    display_description(&running.description)
+                ));
             }
             Err(error) => self.error = Some(error.to_string()),
         }
@@ -2446,67 +2511,145 @@ impl Shell {
             &self.currency,
         );
         let billed_money = format_money_totals(&billed_amounts, &self.currency);
-        // Header totals (Toggl Reports Total/Billable/Amount + Bonsai Unbilled/Billed).
-        // Iteration 3: structured 4-stat row instead of two plain strings.
-        let stat_cell = |label: &'static str, value: String| {
-            div().flex().flex_col().gap_1().child(value).child(
-                div()
-                    .text_color(rgb(0x5b6f69))
-                    .child(label.to_string()),
-            )
+
+        let stat_tile = |label: &'static str, value: String, subline: String| {
+            div()
+                .debug_selector(move || format!("time-stat-tile-{label}"))
+                .flex_1()
+                .min_w_0()
+                .p_3()
+                .rounded_md()
+                .bg(rgb(ui::INPUT_BG_IDLE))
+                .border_1()
+                .border_color(rgb(ui::CARD_BORDER))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ui::INK_MUTED))
+                        .child(label.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(ui::INK))
+                        .truncate()
+                        .child(value),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(ui::INK_MUTED))
+                        .truncate()
+                        .child(subline),
+                )
         };
-        let summary_card = div().flex().flex_col().gap_3().child(
-            div().flex().gap_4().child(stat_cell(
+        let summary_grid = div()
+            .debug_selector(|| "time-summary-grid".to_string())
+            .flex()
+            .gap_3()
+            .child(stat_tile(
                 "TODAY",
                 format_hms(summary.today_seconds),
-            )).child(stat_cell(
+                if self.running_timer.is_some() {
+                    "Incl. active timer (UTC)".to_string()
+                } else {
+                    "UTC calendar day".to_string()
+                },
+            ))
+            .child(stat_tile(
                 "THIS WEEK",
                 format_hms(summary.week_seconds),
-            )).child(stat_cell(
+                "Last 7 UTC days".to_string(),
+            ))
+            .child(stat_tile(
                 "UNBILLED",
-                format!(
-                    "{} ({})",
-                    format_hms(summary.unbilled_seconds),
-                    format_money(summary.unbilled_cents, &self.currency)
-                ),
-            )).child(stat_cell(
+                format_hms(summary.unbilled_seconds),
+                format_money(summary.unbilled_cents, &self.currency),
+            ))
+            .child(stat_tile(
                 "BILLED",
-                format!(
-                    "{} ({})",
-                    format_hms(summary.billed_seconds),
-                    billed_money
-                ),
-            )),
-        );
+                format_hms(summary.billed_seconds),
+                billed_money.clone(),
+            ));
 
-        // Client-grouped picker so the timer target carries its billing
-        // context (Bonsai pattern: Project with client + rate at start time).
+        // Client-grouped picker so the timer and manual entry target carry
+        // their billing context (client + rate).
         let mut picker = div().flex().flex_col().gap_3();
         for client in &self.clients {
-            let mut rows = div().flex().flex_col().gap_2();
+            let mut rows = div().flex().flex_col().gap_1();
             let mut has_projects = false;
             for project in self.projects.iter().filter(|p| p.client_id == client.id) {
                 has_projects = true;
-                let rate = self.project_rate_label(project.id);
-                let label = format!(
-                    "{}{} · {}",
-                    if self.selected_project_id == Some(project.id) {
-                        "✓  "
-                    } else {
-                        ""
-                    },
-                    project.name,
-                    rate
+                let id = project.id;
+                let selected = self.selected_project_id == Some(id);
+                let rate = self.project_rate_label(id);
+                rows = rows.child(
+                    ui::selectable_row(selected)
+                        .id(("project-select", id as u64))
+                        .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(ui::project_dot(id, 8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(if selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .truncate()
+                                        .child(project.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(ui::INK_MUTED))
+                                        .truncate()
+                                        .child(rate),
+                                ),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                let client_id = this
+                                    .projects
+                                    .iter()
+                                    .find(|project| project.id == id)
+                                    .map(|project| project.client_id);
+                                this.selected_project_id = Some(id);
+                                this.selected_client_id = client_id;
+                                this.refresh();
+                                cx.notify();
+                            }),
+                        ),
                 );
-                rows = rows.child(self.project_button(project.id, label, cx));
             }
             if has_projects {
                 picker = picker.child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap_2()
-                        .child(client.name.clone())
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(ui::INK_MUTED))
+                                .child(client.name.clone()),
+                        )
                         .child(rows),
                 );
             }
@@ -2515,8 +2658,14 @@ impl Shell {
             div()
                 .flex()
                 .flex_col()
+                .items_start()
                 .gap_3()
-                .child("Create a project before recording time.")
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(ui::INK_MUTED))
+                        .child("Create a project before recording time."),
+                )
                 .child(self.action_button(
                     "action-go-projects-time",
                     Page::Projects,
@@ -2528,23 +2677,23 @@ impl Shell {
         };
 
         let selected_target = match self.selected_project_id {
-            Some(id) => {
-                let project = self.projects.iter().find(|p| p.id == id);
-                match project {
-                    Some(project) => format!(
-                        "For: {} · {} ({})",
-                        self.client_label(project.client_id),
-                        project.name,
-                        self.project_rate_label(id)
-                    ),
-                    None => "For: selected project is no longer available".to_string(),
-                }
-            }
+            Some(id) => match self.projects.iter().find(|p| p.id == id) {
+                Some(project) => format!(
+                    "For: {} · {} ({})",
+                    self.client_label(project.client_id),
+                    project.name,
+                    self.project_rate_label(id)
+                ),
+                None => "For: selected project is no longer available".to_string(),
+            },
             None => "For: no project selected".to_string(),
         };
-        // Timeline hero (mint panel): the live clock large, billing context
-        // first-class, description + start/stop below. Same control IDs and
-        // behavior as before, restyled around time-as-space.
+
+        let active_project_id = self
+            .running_timer
+            .as_ref()
+            .map(|timer| timer.project_id)
+            .or(self.selected_project_id);
         let hero_context = match self.running_timer.as_ref() {
             Some(timer) => {
                 let client_id = self
@@ -2553,36 +2702,109 @@ impl Shell {
                     .find(|p| p.id == timer.project_id)
                     .map(|p| p.client_id)
                     .unwrap_or(-1);
+                let billable_suffix = if timer.billable { "" } else { " · non-billable" };
                 format!(
-                    "● LIVE · {} · {} ({})",
+                    "{} · {} ({}){billable_suffix}",
                     self.client_label(client_id),
                     self.project_label(timer.project_id),
-                    self.project_rate_label(timer.project_id)
+                    self.project_rate_label(timer.project_id),
                 )
             }
             None => selected_target.clone(),
         };
-        let hero_clock = match self.running_timer.as_ref() {
-            Some(timer) => format_hms(running_elapsed(now, timer.start_at)),
-            None => format_hms(summary.today_seconds),
-        };
-        let hero_sub = match self.running_timer.as_ref() {
-            Some(timer) => format!(
-                "tracking — {} · started {} UTC",
-                display_description(&timer.description),
-                format_timestamp_utc(timer.start_at),
-            ),
-            None => format!(
-                "{} today · {} unbilled ({})",
+        let (hero_clock, hero_clock_note, hero_sub) = match self.running_timer.as_ref() {
+            Some(timer) => {
+                let elapsed = running_elapsed(now, timer.start_at);
+                let prior = prior_task_seconds(&self.all_entries, timer);
+                let clock_note = if prior > 0 {
+                    format!(
+                        "this session · {} total on task",
+                        format_hms(prior.saturating_add(elapsed))
+                    )
+                } else {
+                    "current session".to_string()
+                };
+                let mut sub = format!(
+                    "Working on: {} · started {} UTC",
+                    display_description(&timer.description),
+                    format_timestamp_utc(timer.start_at),
+                );
+                if prior > 0 {
+                    sub.push_str(&format!(" · +{} logged earlier", format_hms(prior)));
+                }
+                (format_hms(elapsed), clock_note, sub)
+            }
+            None => (
                 format_hms(summary.today_seconds),
-                format_hms(summary.unbilled_seconds),
-                format_money(summary.unbilled_cents, &self.currency),
+                "logged today (UTC)".to_string(),
+                format!(
+                    "{} unbilled ({}) · {} this week",
+                    format_hms(summary.unbilled_seconds),
+                    format_money(summary.unbilled_cents, &self.currency),
+                    format_hms(summary.week_seconds),
+                ),
             ),
         };
-        let timer_controls = if self.running_timer.is_some() {
-            div().flex().flex_col().gap_2().child(
-                ui::btn_primary()
+
+        let mut hero_header_left = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .flex_1();
+        if let Some(pid) = active_project_id {
+            hero_header_left = hero_header_left.child(ui::project_dot(pid, 9.));
+        }
+        hero_header_left = hero_header_left.child(
+            div()
+                .min_w_0()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(ui::INK_MUTED))
+                .truncate()
+                .child(hero_context),
+        );
+        let hero_badge = if self.running_timer.is_some() {
+            ui::pill(ui::LIVE_BG, ui::LIVE_FG).child("● Live".to_string())
+        } else {
+            ui::pill(ui::CARD_BG, ui::INK_MUTED)
+                .border_1()
+                .border_color(rgb(ui::CARD_BORDER))
+                .child("○ Idle".to_string())
+        };
+
+        let mut clock_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap_3()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(38.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(ui::INK))
+                            .child(hero_clock),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(rgb(ui::INK_MUTED))
+                            .truncate()
+                            .child(hero_clock_note),
+                    ),
+            );
+        if self.running_timer.is_some() {
+            clock_row = clock_row.child(
+                ui::btn_primary_compact()
                     .id("timer-stop")
+                    .debug_selector(|| "time-stop-btn".to_string())
                     .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
                     .child("Stop timer")
                     .on_mouse_down(
@@ -2592,16 +2814,179 @@ impl Shell {
                             cx.notify();
                         }),
                     ),
+            );
+        }
+
+        let mut hero = div()
+            .debug_selector(|| "time-hero".to_string())
+            .p_5()
+            .rounded_lg()
+            .bg(rgb(ui::HERO_BG))
+            .border_1()
+            .border_color(rgb(0xcde0d8))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(hero_header_left)
+                    .child(hero_badge),
             )
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(self.text_field("What are you working on?", Field::TimerDescription, cx))
-                .child(
-                    ui::btn_primary()
+            .child(clock_row)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(ui::INK_MUTED))
+                    .truncate()
+                    .child(hero_sub),
+            );
+
+        if self.running_timer.is_none() {
+            if self.projects.is_empty() {
+                hero = hero.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(rgb(ui::INK))
+                                .child("Create a project before starting a timer."),
+                        )
+                        .child(
+                            ui::btn_primary_compact()
+                                .id("action-go-projects-hero")
+                                .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
+                                .child("Go to projects")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.navigate_to(Page::Projects);
+                                        this.focus_root(window);
+                                        cx.notify();
+                                    }),
+                                ),
+                        ),
+                );
+            } else {
+                let mut project_chips = div().flex().flex_wrap().gap_2();
+                for project in &self.projects {
+                    let pid = project.id;
+                    let selected = self.selected_project_id == Some(pid);
+                    project_chips = project_chips.child(
+                        div()
+                            .id(("time-hero-proj", pid as u64))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px_2()
+                            .py_1()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .border_1()
+                            .border_color(rgb(if selected {
+                                ui::PRIMARY
+                            } else {
+                                ui::CARD_BORDER
+                            }))
+                            .bg(rgb(if selected {
+                                ui::PRIMARY
+                            } else {
+                                ui::CARD_BG
+                            }))
+                            .text_color(rgb(if selected { 0xffffff } else { ui::INK }))
+                            .hover(|s| {
+                                if selected {
+                                    s.bg(rgb(ui::PRIMARY_HOVER))
+                                } else {
+                                    s.bg(rgb(ui::HOVER_ROW))
+                                }
+                            })
+                            .active(|s| {
+                                s.bg(rgb(if selected {
+                                    ui::PRIMARY_PRESS
+                                } else {
+                                    ui::SECONDARY_PRESS
+                                }))
+                            })
+                            .child(ui::project_dot(pid, 8.))
+                            .child(div().max_w(px(200.)).truncate().child(project.name.clone()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    let client_id = this
+                                        .projects
+                                        .iter()
+                                        .find(|project| project.id == pid)
+                                        .map(|project| project.client_id);
+                                    this.selected_project_id = Some(pid);
+                                    this.selected_client_id = client_id;
+                                    this.refresh();
+                                    cx.notify();
+                                }),
+                            ),
+                    );
+                }
+
+                let value = self.timer_description.clone();
+                let has_value = !value.is_empty();
+                let active = self.active_field == Some(Field::TimerDescription);
+                let cursor = clamp_char_boundary(&value, self.text_cursor);
+                let text = if active {
+                    format!("{}▏{}", &value[..cursor], &value[cursor..])
+                } else if value.is_empty() {
+                    "What are you working on?".to_string()
+                } else {
+                    value
+                };
+                let timer_input = ui::input_box(active)
+                    .id(("field-input", Field::TimerDescription as usize))
+                    .bg(rgb(ui::INPUT_BG))
+                    .text_color(if has_value || active {
+                        rgb(0x203a34)
+                    } else {
+                        rgb(0x7d8d87)
+                    })
+                    .child(div().truncate().child(text))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.active_field = Some(Field::TimerDescription);
+                            this.text_cursor = this.field_value(Field::TimerDescription).len();
+                            this.focus_root(window);
+                            cx.notify();
+                        }),
+                    );
+                let mut start_row = div().flex().items_center().gap_2().child(timer_input);
+                if has_value {
+                    start_row = start_row.child(
+                        ui::chip_clear()
+                            .id(("field-clear", Field::TimerDescription as usize))
+                            .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                            .child("Clear")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.field_value_mut(Field::TimerDescription).clear();
+                                    this.active_field = Some(Field::TimerDescription);
+                                    this.text_cursor = 0;
+                                    this.focus_root(window);
+                                    cx.notify();
+                                }),
+                            ),
+                    );
+                }
+                start_row = start_row.child(
+                    ui::btn_primary_compact()
                         .id("timer-start")
+                        .debug_selector(|| "time-start-btn".to_string())
                         .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
                         .child("Start timer")
                         .on_mouse_down(
@@ -2611,110 +2996,123 @@ impl Shell {
                                 cx.notify();
                             }),
                         ),
-                )
-        };
-        let hero = div()
-            .p_4()
-            .rounded_lg()
-            .bg(rgb(0xe3eee9))
-            .border_1()
-            .border_color(rgb(0xcde0d8))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(ui::INK_MUTED))
-                    .child(hero_context),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_size(px(40.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(ui::INK))
-                            .child(hero_clock),
-                    )
-                    .child(if self.running_timer.is_some() {
-                        div()
-                            .p_2()
-                            .rounded_md()
-                            .bg(rgb(0xdcfce7))
-                            .text_color(rgb(0x166534))
-                            .child("● live".to_string())
-                    } else {
-                        div()
-                            .p_2()
-                            .rounded_md()
-                            .bg(rgb(0xffffff))
-                            .text_color(rgb(0x5b6f69))
-                            .child("○ idle".to_string())
-                    }),
-            )
-            .child(
-                div()
-                    .text_color(rgb(0x5b6f69))
-                    .child(hero_sub),
-            )
-            .child(timer_controls);
+                );
+                hero = hero.child(project_chips).child(start_row);
 
-        let billable_label = if self.manual_billable {
-            "Manual entry: billable (click to make non-billable)"
-        } else {
-            "Manual entry: non-billable (click to make billable)"
-        };
-        let mut manual_form = div()
+                let recent = recent_continuable_entries(&self.all_entries, 3);
+                if !recent.is_empty() {
+                    let mut recent_row = div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(ui::INK_MUTED))
+                                .child("Continue recent:"),
+                        );
+                    for entry in recent {
+                        let id = entry.id;
+                        recent_row = recent_row.child(
+                            div()
+                                .id(("recent-continue", id as u64))
+                                .debug_selector(move || format!("time-recent-continue-{id}"))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .px_2()
+                                .py(px(4.))
+                                .rounded_md()
+                                .bg(rgb(ui::CARD_BG))
+                                .border_1()
+                                .border_color(rgb(0xcde0d8))
+                                .text_size(px(12.))
+                                .text_color(rgb(ui::INK))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(ui::SELECTED_ROW)))
+                                .active(|s| s.bg(rgb(ui::SECONDARY_PRESS)))
+                                .child(ui::project_dot(entry.project_id, 7.))
+                                .child(
+                                    div().child(format!(
+                                        "▶ {}",
+                                        ellipsize(display_description(&entry.description), 32),
+                                    )),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.continue_from_entry(id);
+                                        cx.notify();
+                                    }),
+                                ),
+                        );
+                    }
+                    hero = hero.child(recent_row);
+                }
+            }
+        }
+
+        let billable_toggle = div()
+            .id("manual-billable-toggle")
+            .px_3()
+            .py(px(6.))
+            .rounded_md()
+            .bg(rgb(if self.manual_billable {
+                ui::LIVE_BG
+            } else {
+                ui::SECONDARY_BG
+            }))
+            .text_color(rgb(if self.manual_billable {
+                ui::LIVE_FG
+            } else {
+                0x57534e
+            }))
+            .border_1()
+            .border_color(rgb(ui::CARD_BORDER))
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .whitespace_nowrap()
             .flex()
-            .flex_col()
-            .gap_2()
-            .child(self.text_field("Description", Field::ManualDescription, cx))
-            .child(self.text_field("Start date (YYYY-MM-DD, UTC)", Field::ManualDate, cx))
-            .child(self.text_field("Start time (HH:MM or HH:MM:SS, UTC)", Field::ManualStart, cx))
-            .child(self.text_field("End date (YYYY-MM-DD, UTC)", Field::ManualEndDate, cx))
-            .child(self.text_field("End time (HH:MM or HH:MM:SS, UTC)", Field::ManualEnd, cx))
+            .items_center()
+            .gap(px(6.))
+            .hover(|s| {
+                s.bg(rgb(if self.manual_billable {
+                    ui::SELECTED_ROW
+                } else {
+                    ui::SECONDARY_HOVER
+                }))
+            })
+            .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
             .child(
-                ui::btn_secondary()
-                    .id("manual-billable-toggle")
-                    .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
-                    .child(billable_label)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.manual_billable = !this.manual_billable;
-                            cx.notify();
-                        }),
-                    ),
+                div()
+                    .w(px(7.))
+                    .h(px(7.))
+                    .rounded_full()
+                    .bg(rgb(if self.manual_billable { 0x16a34a } else { 0xa8a29e })),
             )
-            .child(
-                ui::btn_primary()
-                    .id("manual-save")
-                    .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
-                    .child(if self.editing_entry.is_some() {
-                        "Save time entry changes"
-                    } else {
-                        "Add manual time"
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.save_manual_entry();
-                            cx.notify();
-                        }),
-                    ),
+            .child(if self.manual_billable {
+                "Billable (click to switch)"
+            } else {
+                "Non-billable (click to switch)"
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.manual_billable = !this.manual_billable;
+                    cx.notify();
+                }),
             );
+
+        let mut manual_actions_right = div().flex().items_center().gap_2().flex_shrink_0();
         if self.editing_entry.is_some() {
-            manual_form = manual_form.child(
-                ui::btn_secondary()
+            manual_actions_right = manual_actions_right.child(
+                ui::btn_secondary_compact()
                     .id("entry-cancel-edit")
                     .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
-                    .child("Cancel time entry edit")
+                    .child("Cancel")
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -2724,9 +3122,78 @@ impl Shell {
                     ),
             );
         }
+        manual_actions_right = manual_actions_right.child(
+            ui::btn_primary_compact()
+                .id("manual-save")
+                .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
+                .child(if self.editing_entry.is_some() {
+                    "Save changes"
+                } else {
+                    "Add manual time"
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.save_manual_entry();
+                        cx.notify();
+                    }),
+                ),
+        );
+
+        let manual_form = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.text_field("Description", Field::ManualDescription, cx))
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.text_field("Start date (UTC)", Field::ManualDate, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.text_field("Start time (HH:MM[:SS])", Field::ManualStart, cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.text_field("End date (UTC)", Field::ManualEndDate, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.text_field("End time (HH:MM[:SS])", Field::ManualEnd, cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pt_1()
+                    .child(billable_toggle)
+                    .child(manual_actions_right),
+            );
+        let mut pending_form = Some(manual_form);
 
         // Day-grouped history across all projects (Toggl/Remote pattern).
-        // The running timer lives in the panel above, so it is excluded here.
+        // The running timer lives in the hero above, so it is excluded here.
         let today = domain::iso_date_from_unix(now);
         let yesterday = domain::add_days(&today, -1).unwrap_or_default();
         let groups = group_time_entries_by_day(&self.all_entries);
@@ -2738,32 +3205,21 @@ impl Shell {
             .max()
             .unwrap_or(0)
             .max(1);
-        let mut history = div().flex().flex_col().gap_3();
+        let mut history = div().flex().flex_col().gap_4();
         for (day, items) in &groups {
             let (day_total, day_amounts) =
                 day_totals(items, &self.projects, &self.invoices, &self.currency);
-            // Day totals H:MM:SS (Toggl Today 3:54:48 pattern).
-            // Iteration 4: label left, time + $ pills right (Bonsai day value).
-            // Day $ includes invoiced billable hourly value so billed days
-            // still show what was earned, not $0, grouped by invoice currency.
             let day_label = day_label_for(day, &today, &yesterday);
-            let mut totals = div().flex().items_center().gap_2().child(
-                div()
-                    .p_2()
-                    .rounded_md()
-                    .bg(rgb(0xe7eeeb))
-                    .child(format_hms(day_total)),
-            );
+            let mut totals = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(ui::pill(0xe7eeeb, ui::INK).child(format_hms(day_total)));
             for (currency, cents) in day_amounts {
                 if cents > 0 {
-                    totals = totals.child(
-                        div()
-                            .p_2()
-                            .rounded_md()
-                            .bg(rgb(0x254b42))
-                            .text_color(rgb(0xffffff))
-                            .child(format_money(cents, &currency)),
-                    );
+                    totals = totals
+                        .child(ui::pill(ui::PRIMARY, 0xffffff).child(format_money(cents, &currency)));
                 }
             }
             let header = div()
@@ -2771,40 +3227,34 @@ impl Shell {
                 .justify_between()
                 .items_center()
                 .gap_2()
-                .child(day_label)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ui::INK))
+                        .child(day_label),
+                )
                 .child(totals);
-            let mut rows = div().flex().flex_col().gap_2();
-            for entry in items {
+            let mut rows = div().flex().flex_col();
+            for (index, entry) in items.iter().enumerate() {
+                let id = entry.id;
+                let duration_secs = entry.duration_seconds().unwrap_or(0);
                 let duration = entry
                     .duration_seconds()
                     .map(format_hms)
                     .unwrap_or_else(|| "running".to_string());
                 let time_range = format_entry_time_range(entry.start_at, entry.end_at);
-                // Iteration 4: $ pill shows billable hourly value even when
-                // invoiced (Bonsai Billed $), so billed rows keep their
-                // earned amount next to the invoiced pill.
                 let currency = entry_currency(entry, &self.invoices, &self.currency);
                 let amount_pill: Option<String> = row_amount_cents(entry, &self.projects)
                     .map(|cents| format_money(cents, currency));
                 let status_label = row_status_label(entry);
-                let (status_bg, status_fg, dot_color) = if entry.is_invoiced() {
-                    (
-                        rgb(0xdcfce7),
-                        rgb(0x166534),
-                        rgb(0x22c55e),
-                    )
+                let (status_bg, status_fg) = if entry.is_invoiced() {
+                    (ui::LIVE_BG, ui::LIVE_FG)
                 } else if entry.billable {
-                    (
-                        rgb(0xfef3c7),
-                        rgb(0x92400e),
-                        rgb(0x16a34a),
-                    )
+                    (ui::AMBER_BG, ui::AMBER_FG)
                 } else {
-                    (
-                        rgb(0xe7e5e4),
-                        rgb(0x57534e),
-                        rgb(0xa8a29e),
-                    )
+                    (ui::SECONDARY_BG, 0x57534e)
                 };
                 let project = self.projects.iter().find(|p| p.id == entry.project_id);
                 let context = match project {
@@ -2815,47 +3265,112 @@ impl Shell {
                     ),
                     None => format!("Project {}", entry.project_id),
                 };
-                // Two-line Toggl/ClickUp row: dot + description + H:MM:SS,
-                // then context + time range + true $ / status pills.
-                let mut top = div().flex().items_center().gap_2().child(
-                    div().w(px(8.)).h(px(8.)).rounded_md().bg(dot_color),
-                ).child(format!(
-                    "{} · {duration}",
-                    display_description(&entry.description),
-                ));
-                if let Some(money) = amount_pill {
-                    top = top.child(
+                let is_editing = self.editing_entry == Some(id);
+                let is_running_match = task_matches_running(entry, self.running_timer.as_ref());
+
+                let left = div()
+                    .flex_grow()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
                         div()
-                            .p_2()
-                            .rounded_md()
-                            .bg(rgb(0x254b42))
-                            .text_color(rgb(0xffffff))
-                            .child(money),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(ui::project_dot(entry.project_id, 9.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(ui::INK))
+                                    .truncate()
+                                    .child(display_description(&entry.description).to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(ui::pill(status_bg, status_fg).child(status_label))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(ui::INK_MUTED))
+                                    .child(format!("{time_range} UTC")),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(ui::INK_MUTED))
+                                    .truncate()
+                                    .child(format!("· {context}")),
+                            ),
+                    );
+
+                let fill_w =
+                    (duration_secs as f32 / max_entry_secs as f32 * 72.).clamp(4., 72.);
+                let mut actions = div()
+                    .w(px(148.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2();
+                if !entry.is_running() && !entry.is_invoiced() {
+                    actions = actions.child(
+                        ui::btn_secondary_compact()
+                            .id(("entry-edit", id as u64))
+                            .debug_selector(move || format!("time-entry-edit-{id}"))
+                            .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                            .child(if is_editing { "Editing" } else { "Edit" })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.begin_edit_entry(id);
+                                    cx.notify();
+                                }),
+                            ),
                     );
                 }
-                top = top.child(
-                    div()
-                        .p_2()
-                        .rounded_md()
-                        .bg(status_bg)
-                        .text_color(status_fg)
-                        .child(status_label),
-                );
-                let mut row = div().flex().flex_col().gap_1().child(top);
-                row = row.child(
-                    div()
-                        .text_color(rgb(0x5b6f69))
-                        .child(format!("{context} · {time_range}")),
-                );
-                // Timeline bar: entry length as space, project-color keyed.
-                if let Some(duration_secs) = entry.duration_seconds() {
-                    let fill_w =
-                        (duration_secs as f32 / max_entry_secs as f32 * 120.).clamp(4., 120.);
-                    row = row.child(
+                if is_running_match {
+                    actions = actions.child(
+                        ui::pill(ui::LIVE_BG, ui::LIVE_FG).child("● Running".to_string()),
+                    );
+                } else {
+                    actions = actions.child(
+                        ui::btn_continue()
+                            .id(("entry-continue", id as u64))
+                            .debug_selector(move || format!("time-entry-continue-{id}"))
+                            .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                            .child("▶ Continue")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.continue_from_entry(id);
+                                    cx.notify();
+                                }),
+                            ),
+                    );
+                }
+
+                let right = div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
                         div()
-                            .w(px(120.))
+                            .w(px(72.))
                             .h(px(6.))
                             .rounded_full()
+                            .flex_shrink_0()
                             .bg(rgb(0xeef2f0))
                             .child(
                                 div()
@@ -2864,24 +3379,76 @@ impl Shell {
                                     .rounded_full()
                                     .bg(rgb(ui::project_color(entry.project_id))),
                             ),
-                    );
+                    )
+                    .child(
+                        div()
+                            .w(px(58.))
+                            .flex_shrink_0()
+                            .text_right()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ui::INK))
+                            .child(duration),
+                    )
+                    .child(div().w(px(86.)).flex_shrink_0().flex().justify_end().child(
+                        match amount_pill {
+                            Some(money) => ui::pill(ui::PRIMARY, 0xffffff).child(money),
+                            None => div()
+                                .text_size(px(12.))
+                                .text_color(rgb(ui::INK_MUTED))
+                                .child("—".to_string()),
+                        },
+                    ))
+                    .child(actions);
+
+                let mut row = div()
+                    .debug_selector(move || format!("time-entry-row-{id}"))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .py(px(10.))
+                    .px_2();
+                if index > 0 {
+                    row = row.border_t_1().border_color(rgb(ui::CARD_BORDER));
                 }
-                if !entry.is_running() && !entry.is_invoiced() {
-                    let id = entry.id;
-                    row = row.child(
-                        ui::btn_secondary()
-                            .id(("entry-edit", id as u64))
-                            .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
-                            .child("Edit")
-                            .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.begin_edit_entry(id);
-                            cx.notify();
-                        }),
-                    ));
+                if is_editing {
+                    row = row.bg(rgb(ui::SELECTED_ROW)).rounded_md();
                 }
-                rows = rows.child(row);
+                rows = rows.child(row.child(left).child(right));
+
+                if is_editing {
+                    if let Some(form) = pending_form.take() {
+                        rows = rows.child(
+                            div()
+                                .debug_selector(|| "time-inline-edit".to_string())
+                                .my_2()
+                                .p_3()
+                                .rounded_md()
+                                .bg(rgb(ui::INPUT_BG_IDLE))
+                                .border_1()
+                                .border_color(rgb(ui::INPUT_FOCUS))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(ui::card_title("Edit time entry".to_string()))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(ui::INK_MUTED))
+                                                .child(format!("{context} · times in UTC")),
+                                        ),
+                                )
+                                .child(form),
+                        );
+                    }
+                }
             }
             history = history.child(div().flex().flex_col().gap_2().child(header).child(rows));
         }
@@ -2893,6 +3460,7 @@ impl Shell {
             today_hour_entry_ids(&self.all_entries, self.running_timer.as_ref(), now);
         let live_id = self.running_timer.as_ref().map(|timer| timer.id);
         let mut strip = div().flex().gap_1();
+        let mut strip_project_ids: Vec<domain::Id> = Vec::new();
         for (i, cell) in hour_cells.iter().enumerate() {
             match cell {
                 Some(entry_id) => {
@@ -2908,6 +3476,11 @@ impl Shell {
                                 .filter(|timer| timer.id == entry_id)
                                 .map(|timer| timer.project_id)
                         });
+                    if let Some(pid) = project_id
+                        && !strip_project_ids.contains(&pid)
+                    {
+                        strip_project_ids.push(pid);
+                    }
                     let bg = match project_id {
                         Some(pid) if Some(entry_id) == live_id => {
                             rgba((ui::project_color(pid) << 8) | 0x8c)
@@ -2917,13 +3490,14 @@ impl Shell {
                     };
                     let mut block = div()
                         .flex_1()
-                        .h(px(32.))
+                        .h(px(30.))
                         .rounded_sm()
                         .bg(bg)
                         .cursor_pointer()
-                        .id(("timeline-hour", i as u64));
+                        .id(("timeline-hour", i as u64))
+                        .debug_selector(move || format!("time-strip-cell-{i}"));
                     if self.selected_timeline_id == Some(entry_id) {
-                        block = block.border_1().border_color(rgb(ui::INK));
+                        block = block.border_2().border_color(rgb(0x0d211d));
                     }
                     strip = strip.child(block.on_mouse_down(
                         MouseButton::Left,
@@ -2937,7 +3511,7 @@ impl Shell {
                     strip = strip.child(
                         div()
                             .flex_1()
-                            .h(px(32.))
+                            .h(px(30.))
                             .rounded_sm()
                             .bg(rgb(0xeef2f0)),
                     );
@@ -2961,19 +3535,45 @@ impl Shell {
                         .duration_seconds()
                         .map(format_hms)
                         .unwrap_or_else(|| "running".to_string());
+                    let time_range = format_entry_time_range(entry.start_at, entry.end_at);
                     let currency = entry_currency(entry, &self.invoices, &self.currency);
-                    let mut line = format!(
+                    let mut top = format!(
                         "{} · {duration}",
                         display_description(&entry.description),
                     );
                     if let Some(cents) = row_amount_cents(entry, &self.projects) {
-                        line.push_str(&format!(" · {}", format_money(cents, currency)));
+                        top.push_str(&format!(" · {}", format_money(cents, currency)));
                     }
-                    line.push_str(&format!(" · {}", row_status_label(entry)));
-                    let mut detail = div().flex().flex_col().gap_2().child(line);
+                    top.push_str(&format!(" · {}", row_status_label(entry)));
+                    let project_ctx = format!(
+                        "{} · {} UTC",
+                        self.project_label(entry.project_id),
+                        time_range
+                    );
+                    let mut actions = div().flex().items_center().gap_2().flex_shrink_0();
+                    if task_matches_running(entry, self.running_timer.as_ref()) {
+                        actions = actions.child(
+                            ui::pill(ui::LIVE_BG, ui::LIVE_FG).child("● Running".to_string()),
+                        );
+                    } else if !entry.is_running() {
+                        actions = actions.child(
+                            ui::btn_continue()
+                                .id(("timeline-continue", id as u64))
+                                .debug_selector(move || format!("time-strip-continue-{id}"))
+                                .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                                .child("▶ Continue")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.continue_from_entry(id);
+                                        cx.notify();
+                                    }),
+                                ),
+                        );
+                    }
                     if !entry.is_running() && !entry.is_invoiced() {
-                        detail = detail.child(
-                            ui::btn_secondary()
+                        actions = actions.child(
+                            ui::btn_secondary_compact()
                                 .id(("timeline-edit", id as u64))
                                 .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
                                 .child("Load into editor")
@@ -2986,99 +3586,267 @@ impl Shell {
                                 ),
                         );
                     }
-                    detail
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .bg(rgb(ui::HOVER_ROW))
+                        .border_1()
+                        .border_color(rgb(ui::CARD_BORDER))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .flex_1()
+                                .child(ui::project_dot(entry.project_id, 9.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(ui::INK))
+                                                .truncate()
+                                                .child(top),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(ui::INK_MUTED))
+                                                .truncate()
+                                                .child(project_ctx),
+                                        ),
+                                ),
+                        )
+                        .child(actions)
                 } else if let Some(timer) =
                     self.running_timer.as_ref().filter(|timer| timer.id == id)
                 {
-                    div().flex().flex_col().gap_2().child(format!(
-                        "{} · {} · live",
-                        display_description(&timer.description),
-                        format_hms(running_elapsed(now, timer.start_at)),
-                    ))
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .bg(rgb(ui::HOVER_ROW))
+                        .border_1()
+                        .border_color(rgb(ui::CARD_BORDER))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(ui::project_dot(timer.project_id, 9.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(ui::INK))
+                                        .truncate()
+                                        .child(format!(
+                                            "{} · {} · {}",
+                                            display_description(&timer.description),
+                                            self.project_label(timer.project_id),
+                                            format_hms(running_elapsed(now, timer.start_at)),
+                                        )),
+                                ),
+                        )
+                        .child(ui::pill(ui::LIVE_BG, ui::LIVE_FG).child("● Live".to_string()))
                 } else {
                     div()
+                        .text_size(px(12.))
                         .text_color(rgb(ui::INK_MUTED))
                         .child("That entry is no longer here.".to_string())
                 }
             }
             None => div()
+                .text_size(px(12.))
                 .text_color(rgb(ui::INK_MUTED))
-                .child("Select an hour block to inspect that entry.".to_string()),
+                .child("Click a colored hour block above to inspect, edit, or continue that task.".to_string()),
         };
-        let strip_card = ui::card()
-            .gap_3()
-            .child(ui::card_title("Today as time".to_string()))
-            .child("06:00 → 22:00 UTC · blocks scale with time · select to inspect".to_string())
-            .child(strip)
-            .child(strip_axis)
-            .child(selected_detail);
 
-        let summary_card_element = ui::card()
+        let mut strip_card = ui::card()
+            .debug_selector(|| "time-strip-card".to_string())
             .gap_3()
-            .child("Summary")
-            .child(summary_card)
-            .child(if summary.unbilled_seconds > 0 {
-                format!(
-                    "{} unbilled ({}) — create an invoice to bill it. Billed so far: {} ({}).",
-                    format_hms(summary.unbilled_seconds),
-                    format_money(summary.unbilled_cents, &self.currency),
-                    format_hms(summary.billed_seconds),
-                    billed_money
-                )
-            } else if summary.billed_seconds > 0 {
-                format!(
-                    "Billed so far: {} ({}). Time is stored in UTC.",
-                    format_hms(summary.billed_seconds),
-                    billed_money
-                )
-            } else if stopped_count > 0 {
-                "All tracked time is non-billable or fixed-price, so there is no hourly amount to invoice. Time is stored in UTC.".to_string()
-            } else {
-                "No time tracked yet. Start a timer above — daily totals and unbilled amounts appear here. Time is stored in UTC.".to_string()
-            })
-            .child(self.action_button(
-                "action-create-invoice",
-                Page::Invoices,
-                "Create invoice from unbilled →",
-                cx,
-            ));
-        let project_card = ui::card()
-            .gap_3()
-            .child("Choose a project")
-            .child(project_selection);
-        let manual_card = ui::card()
-            .gap_3()
-            .child(if self.editing_entry.is_some() {
-                "Edit time entry"
-            } else {
-                "Add manual time"
-            })
-            .child(manual_form);
-        let history_card = ui::card()
-            .gap_3()
-            .child(format!("History · {stopped_count}"))
-            .child(if stopped_count == 0 {
-                "No time entries yet. Start the timer or add manual time.".to_string()
-            } else {
-                "Grouped by day across all projects".to_string()
-            })
-            .child(history)
-            .child("Invoiced entries are locked. Cancel a draft invoice to release its entries.")
             .child(
                 div()
-                    .id("time-refresh")
-                    .p_2()
-                    .rounded_md()
-                    .bg(rgb(0xe7eeeb))
-                    .hover(|style| style.bg(rgb(0xffffff)))
-                    .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
-                    .cursor_pointer()
-                    .child("Refresh data")
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                        this.refresh();
-                        cx.notify();
-                    })),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(ui::card_title("Today as time".to_string()))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(ui::INK_MUTED))
+                            .child("06:00 → 22:00 UTC · click a block to inspect or continue"),
+                    ),
+            )
+            .child(strip)
+            .child(strip_axis);
+        if !strip_project_ids.is_empty() {
+            let mut legend = div().flex().flex_wrap().gap_3();
+            for pid in strip_project_ids {
+                legend = legend.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(px(12.))
+                        .text_color(rgb(ui::INK_MUTED))
+                        .child(ui::project_dot(pid, 8.))
+                        .child(self.project_label(pid)),
+                );
+            }
+            strip_card = strip_card.child(legend);
+        }
+        strip_card = strip_card.child(selected_detail);
+
+        let summary_card_element = ui::card()
+            .debug_selector(|| "time-summary-card".to_string())
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(ui::card_title("Summary".to_string()))
+                    .child(
+                        ui::btn_primary_compact()
+                            .id("action-create-invoice")
+                            .debug_selector(|| "time-create-invoice-btn".to_string())
+                            .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
+                            .child("Create invoice from unbilled →")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.navigate_to(Page::Invoices);
+                                    this.focus_root(window);
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            )
+            .child(summary_grid)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(ui::INK_MUTED))
+                    .child(if summary.unbilled_seconds > 0 {
+                        "Unbilled hourly time is ready to invoice. Time is stored in UTC."
+                            .to_string()
+                    } else if summary.billed_seconds > 0 {
+                        "All billable hourly work is invoiced. Time is stored in UTC.".to_string()
+                    } else if stopped_count > 0 {
+                        "Tracked time is non-billable or fixed-price, so there is no hourly amount to invoice. Time is stored in UTC.".to_string()
+                    } else {
+                        "No time tracked yet. Start a timer above — daily totals and unbilled amounts appear here. Time is stored in UTC.".to_string()
+                    }),
             );
+
+        let history_card = ui::card()
+            .debug_selector(|| "time-history-card".to_string())
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(ui::card_title(format!("History · {stopped_count}")))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(ui::INK_MUTED))
+                                    .child(if stopped_count == 0 {
+                                        "No time entries yet. Start the timer or add manual time."
+                                            .to_string()
+                                    } else {
+                                        "Grouped by day across all projects · continue any task to restart its timer".to_string()
+                                    }),
+                            ),
+                    )
+                    .child(
+                        ui::btn_secondary_compact()
+                            .id("time-refresh")
+                            .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                            .child("Refresh data")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.refresh();
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            )
+            .child(history)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(ui::INK_MUTED))
+                    .child("Invoiced entries are locked from editing (you can still continue them as a new timer). Cancel a draft invoice to release entries."),
+            );
+
+        let project_card = ui::card()
+            .debug_selector(|| "time-project-card".to_string())
+            .gap_3()
+            .child(ui::card_title("Choose a project".to_string()))
+            .child(project_selection);
+
+        let manual_card = match pending_form.take() {
+            Some(form) => ui::card()
+                .debug_selector(|| "time-manual-card".to_string())
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(ui::card_title(if self.editing_entry.is_some() {
+                            "Edit time entry".to_string()
+                        } else {
+                            "Add manual time".to_string()
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(ui::INK_MUTED))
+                                .truncate()
+                                .child(selected_target.clone()),
+                        ),
+                )
+                .child(form),
+            None => ui::card()
+                .gap_2()
+                .child(ui::card_title("Add manual time".to_string()))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(ui::INK_MUTED))
+                        .child("Editing an entry inline in History above — save or cancel that edit to add a new manual entry."),
+                ),
+        };
 
         div()
             .flex()
@@ -3087,21 +3855,14 @@ impl Shell {
             .child(hero)
             .child(strip_card)
             .child(summary_card_element)
+            .child(history_card)
             .child(
                 div()
                     .flex()
+                    .items_start()
                     .gap_4()
-                    .child(div().flex_1().min_w_0().child(history_card))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_4()
-                            .child(manual_card)
-                            .child(project_card),
-                    ),
+                    .child(div().w(px(252.)).flex_shrink_0().child(project_card))
+                    .child(div().flex_1().min_w_0().child(manual_card)),
             )
     }
 
@@ -3694,9 +4455,19 @@ fn format_edit_time_utc(timestamp: i64) -> String {
 }
 
 fn format_entry_time_range(start_at: i64, end_at: Option<i64>) -> String {
-    let start = format_edit_time_utc(start_at);
+    let start = format_time_utc(start_at);
     let Some(end) = end_at else { return start };
-    let range = format!("{start}–{}", format_edit_time_utc(end));
+    // Sub-minute entries need second precision or the range collapses to
+    // "09:00–09:00"; longer entries read cleaner at minute precision.
+    let range = if end - start_at < 60 {
+        format!(
+            "{}–{}",
+            format_edit_time_utc(start_at),
+            format_edit_time_utc(end)
+        )
+    } else {
+        format!("{start}–{}", format_time_utc(end))
+    };
     if start_at.div_euclid(86_400) == end.div_euclid(86_400) {
         range
     } else {
@@ -3741,6 +4512,17 @@ fn display_description(description: &str) -> &str {
     } else {
         description
     }
+}
+
+fn ellipsize(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(max_chars - 1).collect();
+    while !cut.is_empty() && cut.ends_with(char::is_whitespace) {
+        cut.pop();
+    }
+    format!("{cut}…")
 }
 
 /// Pure Time page helpers so headless tests can pin the 9/10 rubric without a
@@ -3926,6 +4708,62 @@ fn today_hour_entry_ids(
         consider(timer.id, timer.start_at, now.max(timer.start_at));
     }
     cells
+}
+
+/// True when `entry` represents the same task currently tracked by `running`
+/// (matching project, trimmed description, and billability).
+fn task_matches_running(
+    entry: &domain::TimeEntry,
+    running: Option<&domain::TimeEntry>,
+) -> bool {
+    running.is_some_and(|current| {
+        current.id == entry.id
+            || (current.project_id == entry.project_id
+                && current.description.trim() == entry.description.trim()
+                && current.billable == entry.billable)
+    })
+}
+
+/// Total stopped seconds logged previously on the same project and non-empty
+/// task description as `running`. Blank descriptions are excluded so unrelated
+/// untitled sessions are not summed together.
+fn prior_task_seconds(entries: &[domain::TimeEntry], running: &domain::TimeEntry) -> i64 {
+    let target = running.description.trim();
+    if target.is_empty() {
+        return 0;
+    }
+    entries
+        .iter()
+        .filter(|entry| {
+            !entry.is_running()
+                && entry.project_id == running.project_id
+                && entry.description.trim() == target
+        })
+        .filter_map(|entry| entry.duration_seconds())
+        .fold(0_i64, i64::saturating_add)
+}
+
+/// Returns up to `limit` most recent stopped entries representing distinct
+/// `(project_id, trimmed description, billable)` tasks for quick continuation.
+fn recent_continuable_entries<'a>(
+    entries: &'a [domain::TimeEntry],
+    limit: usize,
+) -> Vec<&'a domain::TimeEntry> {
+    let mut picked: Vec<&'a domain::TimeEntry> = Vec::new();
+    for entry in entries.iter().filter(|e| !e.is_running()) {
+        if picked.len() >= limit {
+            break;
+        }
+        let duplicate = picked.iter().any(|existing| {
+            existing.project_id == entry.project_id
+                && existing.description.trim() == entry.description.trim()
+                && existing.billable == entry.billable
+        });
+        if !duplicate {
+            picked.push(entry);
+        }
+    }
+    picked
 }
 
 /// One project-color-keyed slice of a day bar in the Overview week chart.
@@ -4539,6 +5377,51 @@ mod time_ui_tests {
         assert_eq!(live[15], Some(9));
         assert_eq!(live[0], None);
     }
+
+    #[test]
+    fn continuation_helpers_match_running_task_sum_prior_and_deduplicate_recent() {
+        let midnight = domain::iso_date_to_unix_seconds("2024-03-05").unwrap();
+        let mut first = stopped_entry(1, 1, midnight + 3_600, 1_800, true, None);
+        first.description = "Design review".to_string();
+        let mut second = stopped_entry(2, 1, midnight + 7_200, 3_600, true, None);
+        second.description = "  Design review ".to_string();
+        let mut non_billable = stopped_entry(3, 1, midnight + 10_800, 900, false, None);
+        non_billable.description = "Design review".to_string();
+        let mut other_proj = stopped_entry(4, 2, midnight + 14_400, 600, true, None);
+        other_proj.description = "API work".to_string();
+        let mut blank = stopped_entry(5, 1, midnight + 18_000, 300, true, None);
+        blank.description = "".to_string();
+        let mut running = running_entry(9, 1, midnight + 21_600);
+        running.description = "Design review".to_string();
+
+        let entries = vec![
+            running.clone(),
+            blank.clone(),
+            other_proj.clone(),
+            non_billable.clone(),
+            second.clone(),
+            first.clone(),
+        ];
+
+        assert!(task_matches_running(&first, Some(&running)));
+        assert!(task_matches_running(&second, Some(&running)));
+        // Different billability is not treated as the same task.
+        assert!(!task_matches_running(&non_billable, Some(&running)));
+        assert!(!task_matches_running(&other_proj, Some(&running)));
+
+        // Prior task seconds sums stopped entries on the same project & trimmed description.
+        assert_eq!(prior_task_seconds(&entries, &running), 1_800 + 3_600 + 900);
+
+        // Blank running descriptions do not sum unrelated blank entries.
+        let mut blank_running = running_entry(10, 1, midnight + 25_200);
+        blank_running.description = "   ".to_string();
+        assert_eq!(prior_task_seconds(&entries, &blank_running), 0);
+
+        // Recent continuable entries skip running timers and deduplicate by (project, desc, billable).
+        let recent = recent_continuable_entries(&entries, 3);
+        let recent_ids: Vec<domain::Id> = recent.iter().map(|e| e.id).collect();
+        assert_eq!(recent_ids, vec![5, 4, 3]);
+    }
 }
 
 /// Headless tests for the app shell: the page state machine and the
@@ -5085,6 +5968,72 @@ mod shell_tests {
             app.invoices.iter().all(|invoice| invoice.project_id != second),
             "the other project's unbilled time stays uninvoiced"
         );
+    }
+
+    #[test]
+    fn continuing_a_previous_task_starts_a_new_timer_and_switches_projects() {
+        let mut app = shell();
+        app.business_name = "Acme Studio".to_string();
+        app.save_settings();
+
+        app.client_name = "Northwind".to_string();
+        app.save_client();
+        app.project_name = "Website".to_string();
+        app.project_rate = "120.00".to_string();
+        app.create_project();
+        let website = app.selected_project_id.expect("website");
+
+        app.client_name = "Contoso".to_string();
+        app.save_client();
+        app.project_name = "Portal".to_string();
+        app.project_rate = "150.00".to_string();
+        app.create_project();
+        let portal = app.selected_project_id.expect("portal");
+
+        let now = storage::now_unix();
+        let (old_id, portal_id) = {
+            let store = app.store.as_ref().expect("store");
+            let old_id = store
+                .add_manual_entry(website, "Design review", now - 7_200, now - 3_600, false)
+                .unwrap();
+            let portal_id = store
+                .add_manual_entry(portal, "API sync", now - 3_600, now - 1_800, true)
+                .unwrap();
+            (old_id, portal_id)
+        };
+        app.refresh();
+
+        // Selection is on Portal; continuing the Website entry retargets selection and starts a live timer.
+        assert_eq!(app.selected_project_id, Some(portal));
+        app.continue_from_entry(old_id);
+        assert!(app.error.is_none(), "{}", error_text(&app));
+        let running = app.running_timer.as_ref().expect("continued timer running");
+        assert_eq!(running.project_id, website);
+        assert_eq!(running.description, "Design review");
+        assert!(!running.billable);
+        assert_eq!(app.selected_project_id, Some(website));
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|s| s.contains("Continued timer"))
+        );
+
+        // Continuing a second task while the first is running stops the first and switches immediately.
+        app.continue_from_entry(portal_id);
+        assert!(app.error.is_none(), "{}", error_text(&app));
+        let switched = app.running_timer.as_ref().expect("switched timer running");
+        assert_eq!(switched.project_id, portal);
+        assert_eq!(switched.description, "API sync");
+        assert!(switched.billable);
+        assert_eq!(app.selected_project_id, Some(portal));
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|s| s.contains("Stopped") && s.contains("continued"))
+        );
+        // Stopped sessions: the 2 initial manual entries + the stopped Design review session.
+        let stopped_count = app.all_entries.iter().filter(|e| !e.is_running()).count();
+        assert_eq!(stopped_count, 3);
     }
 }
 
@@ -5684,4 +6633,165 @@ mod ui_click_tests {
         click(&mut visual, NAV_CLICK_X, NAV_SETTINGS_CENTER_Y);
         assert_eq!(state(&mut visual, &shell).0, Page::Settings);
     }
+
+    #[test]
+    fn time_page_layout_is_balanced_and_continuing_tasks_works_via_clicks() {
+        let mut cx = TestAppContext::single();
+        let (shell, mut visual) = open_shell_sized(&mut cx, WINDOW_W, 1280.0);
+
+        let now = storage::now_unix();
+        let today_start = now - now.rem_euclid(86_400);
+        let (entry_one_id, entry_two_id, website_id, portal_id) = visual.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.business_name = "Acme Studio".to_string();
+                shell.save_settings();
+                shell.client_name = "Northwind".to_string();
+                shell.save_client();
+                shell.project_name = "Website".to_string();
+                shell.project_rate = "120.00".to_string();
+                shell.create_project();
+                let website = shell.selected_project_id.expect("website");
+
+                shell.client_name = "Contoso".to_string();
+                shell.save_client();
+                shell.project_name = "Portal".to_string();
+                shell.project_rate = "150.00".to_string();
+                shell.create_project();
+                let portal = shell.selected_project_id.expect("portal");
+
+                let store = shell.store.as_ref().expect("store");
+                // Entry 1 sits at 09:00–10:00 UTC today (timeline cell index 3 = 09:00).
+                let e1 = store
+                    .add_manual_entry(
+                        website,
+                        "Design homepage layout and navigation hierarchy with long description",
+                        today_start + 9 * 3_600,
+                        today_start + 10 * 3_600,
+                        true,
+                    )
+                    .unwrap();
+                let e2 = store
+                    .add_manual_entry(
+                        portal,
+                        "API auth review",
+                        today_start - 86_400 + 14 * 3_600,
+                        today_start - 86_400 + 15 * 3_600,
+                        false,
+                    )
+                    .unwrap();
+                shell.navigate_to(Page::Time);
+                shell.refresh();
+                cx.notify();
+                (e1, e2, website, portal)
+            })
+        });
+        visual.run_until_parked();
+        assert_eq!(entry_one_id, 1);
+        assert_eq!(entry_two_id, 2);
+
+        // Verify layout proportions: Hero, Today strip, Summary, History all span full content width (~720px),
+        // buttons are compact (not 700px stretched slabs), and History rows do not overflow their card.
+        let hero_b = visual.debug_bounds("time-hero").expect("hero bounds");
+        let start_b = visual.debug_bounds("time-start-btn").expect("start bounds");
+        let strip_b = visual.debug_bounds("time-strip-card").expect("strip bounds");
+        let summary_b = visual.debug_bounds("time-summary-card").expect("summary bounds");
+        let invoice_btn_b = visual
+            .debug_bounds("time-create-invoice-btn")
+            .expect("invoice btn bounds");
+        let history_b = visual.debug_bounds("time-history-card").expect("history bounds");
+        let row1_b = visual.debug_bounds("time-entry-row-1").expect("row 1 bounds");
+        let cont1_b = visual
+            .debug_bounds("time-entry-continue-1")
+            .expect("continue 1 bounds");
+        let edit1_b = visual.debug_bounds("time-entry-edit-1").expect("edit 1 bounds");
+        let project_b = visual.debug_bounds("time-project-card").expect("project bounds");
+        let manual_b = visual.debug_bounds("time-manual-card").expect("manual bounds");
+
+        assert!(f32::from(history_b.size.width) >= 680.0, "history should span full content width, got {:?}", history_b);
+        assert!(
+            (f32::from(hero_b.size.width) - f32::from(history_b.size.width)).abs() < 2.0,
+            "hero and history widths should match"
+        );
+        assert!(
+            (f32::from(strip_b.size.width) - f32::from(history_b.size.width)).abs() < 2.0,
+            "strip and history widths should match"
+        );
+        assert!(
+            (f32::from(summary_b.size.width) - f32::from(history_b.size.width)).abs() < 2.0,
+            "summary and history widths should match"
+        );
+        assert!(f32::from(start_b.size.width) < 180.0, "Start timer button must be compact, got {:?}", start_b);
+        assert!(f32::from(invoice_btn_b.size.width) < 280.0, "Invoice CTA must be compact, got {:?}", invoice_btn_b);
+        assert!(f32::from(cont1_b.size.width) < 140.0, "Continue button must be compact, got {:?}", cont1_b);
+        assert!(f32::from(edit1_b.size.width) < 100.0, "Edit button must be compact, got {:?}", edit1_b);
+        assert!(
+            f32::from(row1_b.right()) <= f32::from(history_b.right()) + 0.5
+                && f32::from(cont1_b.right()) <= f32::from(history_b.right()) + 0.5,
+            "history row and Continue button must stay inside history card"
+        );
+        assert!(
+            f32::from(project_b.right()) < f32::from(manual_b.left()),
+            "project card and manual card must sit side-by-side without overlap"
+        );
+
+        // 1) Click ▶ Continue on entry 1 in History.
+        click(&mut visual, f32::from(cont1_b.center().x), f32::from(cont1_b.center().y));
+        let running = visual.update(|_, cx| shell.read(cx).running_timer.clone()).expect("timer running");
+        assert_eq!(running.project_id, website_id);
+        assert_eq!(running.description, "Design homepage layout and navigation hierarchy with long description");
+        assert!(running.billable);
+
+        // 2) Click ▶ Continue on entry 2 while entry 1's task is running -> switches timer cleanly.
+        let cont2_b = visual
+            .debug_bounds("time-entry-continue-2")
+            .expect("continue 2 bounds");
+        click(&mut visual, f32::from(cont2_b.center().x), f32::from(cont2_b.center().y));
+        let running = visual.update(|_, cx| shell.read(cx).running_timer.clone()).expect("switched timer running");
+        assert_eq!(running.project_id, portal_id);
+        assert_eq!(running.description, "API auth review");
+        assert!(!running.billable);
+
+        // 3) Click Stop timer in Hero -> then click Continue recent chip for entry 1 in Hero.
+        let stop_b = visual.debug_bounds("time-stop-btn").expect("stop btn bounds");
+        assert!(f32::from(stop_b.size.width) < 180.0, "Stop timer button must be compact, got {:?}", stop_b);
+        click(&mut visual, f32::from(stop_b.center().x), f32::from(stop_b.center().y));
+        assert!(visual.update(|_, cx| shell.read(cx).running_timer.is_none()));
+
+        let recent1_b = visual
+            .debug_bounds("time-recent-continue-1")
+            .expect("recent continue 1 bounds");
+        click(&mut visual, f32::from(recent1_b.center().x), f32::from(recent1_b.center().y));
+        let running = visual.update(|_, cx| shell.read(cx).running_timer.clone()).expect("restarted from recent");
+        assert_eq!(running.project_id, website_id);
+        assert_eq!(running.description, "Design homepage layout and navigation hierarchy with long description");
+
+        // 4) Select 09:00 hour block (cell 3) in Today as time, verify Continue works from strip inspector too.
+        let cell3_b = visual.debug_bounds("time-strip-cell-3").expect("strip cell 3");
+        click(&mut visual, f32::from(cell3_b.center().x), f32::from(cell3_b.center().y));
+        assert_eq!(
+            visual.update(|_, cx| shell.read(cx).selected_timeline_id),
+            Some(entry_one_id)
+        );
+
+        // Stop current timer so cell 1's inspector offers ▶ Continue, then click it.
+        let stop_b = visual.debug_bounds("time-stop-btn").expect("stop btn bounds");
+        click(&mut visual, f32::from(stop_b.center().x), f32::from(stop_b.center().y));
+        let strip_cont_b = visual
+            .debug_bounds("time-strip-continue-1")
+            .expect("strip continue 1 bounds");
+        click(&mut visual, f32::from(strip_cont_b.center().x), f32::from(strip_cont_b.center().y));
+        let running = visual.update(|_, cx| shell.read(cx).running_timer.clone()).expect("restarted from strip");
+        assert_eq!(running.project_id, website_id);
+
+        // 5) Click Edit on entry 1 in History -> opens inline editor right under entry 1.
+        let edit1_b = visual.debug_bounds("time-entry-edit-1").expect("edit 1 bounds");
+        click(&mut visual, f32::from(edit1_b.center().x), f32::from(edit1_b.center().y));
+        let inline_b = visual.debug_bounds("time-inline-edit").expect("inline edit panel");
+        let row1_b = visual.debug_bounds("time-entry-row-1").expect("row 1 bounds");
+        assert!(
+            f32::from(inline_b.top()) >= f32::from(row1_b.bottom()) - 1.0,
+            "inline editor must open directly below row 1"
+        );
+    }
+
 }

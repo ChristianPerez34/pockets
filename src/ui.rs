@@ -316,6 +316,86 @@ pub fn btn_danger() -> Div {
         .hover(|s| s.bg(rgb(0xf9d9d6)))
 }
 
+pub fn btn_primary_compact() -> Div {
+    div()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(rgb(PRIMARY))
+        .text_color(rgb(0xffffff))
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .hover(|s| s.bg(rgb(PRIMARY_HOVER)))
+}
+
+pub fn btn_secondary_compact() -> Div {
+    div()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(SECONDARY_BG))
+        .text_color(rgb(INK))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .border_1()
+        .border_color(rgb(CARD_BORDER))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .hover(|s| s.bg(rgb(SECONDARY_HOVER)))
+}
+
+pub fn btn_continue() -> Div {
+    div()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(HERO_BG))
+        .text_color(rgb(INK))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .border_1()
+        .border_color(rgb(0xcde0d8))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .hover(|s| s.bg(rgb(SELECTED_ROW)))
+}
+
+pub fn pill(bg: u32, fg: u32) -> Div {
+    div()
+        .px_2()
+        .py(px(3.))
+        .rounded_md()
+        .bg(rgb(bg))
+        .text_color(rgb(fg))
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .flex_shrink_0()
+}
+
+pub fn project_dot(id: i64, size: f32) -> Div {
+    div()
+        .w(px(size))
+        .h(px(size))
+        .rounded_full()
+        .flex_shrink_0()
+        .bg(rgb(project_color(id)))
+}
+
 pub fn chip_clear() -> Div {
     div()
         .p_2()
@@ -323,6 +403,10 @@ pub fn chip_clear() -> Div {
         .bg(rgb(SECONDARY_BG))
         .text_color(rgb(INK_MUTED))
         .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
         .hover(|s| s.bg(rgb(SECONDARY_HOVER)).text_color(rgb(INK)))
 }
 
@@ -355,6 +439,8 @@ pub fn selectable_row(selected: bool) -> Div {
 pub fn input_box(active: bool) -> Div {
     div()
         .flex_grow()
+        .min_w_0()
+        .overflow_hidden()
         .p_3()
         .rounded_lg()
         .border_1()

@@ -80,6 +80,18 @@ pub struct Invoice {
     pub currency: String,
 }
 
+/// Outcome of continuing a timer from an existing entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContinueOutcome {
+    /// Started a new live entry, optionally stopping the previously running timer.
+    Started {
+        entry_id: Id,
+        stopped_previous: Option<TimeEntry>,
+    },
+    /// A running timer already tracks the same project, description, and billability.
+    AlreadyRunning(TimeEntry),
+}
+
 /// Complete invoice data for review and export. Business details and currency are
 /// read from the snapshot stored when the invoice was created.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -396,16 +408,7 @@ impl Store {
     // ----- time entries -----
 
     pub fn running_timer(&self) -> Result<Option<TimeEntry>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT id, project_id, description, start_at, end_at, billable, invoice_id,
-                        NULL AS billed_cents
-                 FROM time_entries WHERE end_at IS NULL",
-                [],
-                row_to_entry,
-            )
-            .optional()?)
+        query_running_timer(&self.conn)
     }
 
     pub fn start_timer(&self, project_id: Id, description: &str, now: i64) -> Result<Id> {
@@ -420,6 +423,65 @@ impl Store {
             params![project_id, description, now],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Starts a new running timer copying `source_entry_id`'s project,
+    /// description, and billability. Stops any other running timer atomically.
+    pub fn continue_from_entry(
+        &mut self,
+        source_entry_id: Id,
+        now: i64,
+    ) -> Result<ContinueOutcome> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let source = query_entry(&tx, source_entry_id)?;
+        query_project(&tx, source.project_id)?;
+
+        let running = query_running_timer(&tx)?;
+        if let Some(current) = &running {
+            let same_task = current.id == source.id
+                || (current.project_id == source.project_id
+                    && current.description.trim() == source.description.trim()
+                    && current.billable == source.billable);
+            if same_task {
+                return Ok(ContinueOutcome::AlreadyRunning(current.clone()));
+            }
+        }
+
+        let stopped_previous = match running {
+            Some(current) => {
+                domain::elapsed_seconds(current.start_at, now)?;
+                let changed = tx.execute(
+                    "UPDATE time_entries SET end_at = ?1, updated_at = ?1
+                     WHERE id = ?2 AND end_at IS NULL",
+                    params![now, current.id],
+                )?;
+                if changed != 1 {
+                    return Err(StorageError::Conflict("timer"));
+                }
+                Some(query_entry(&tx, current.id)?)
+            }
+            None => None,
+        };
+
+        tx.execute(
+            "INSERT INTO time_entries
+                (project_id, description, start_at, end_at, billable, created_at, updated_at)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?3, ?3)",
+            params![
+                source.project_id,
+                source.description.trim(),
+                now,
+                source.billable as i64
+            ],
+        )?;
+        let entry_id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(ContinueOutcome::Started {
+            entry_id,
+            stopped_previous,
+        })
     }
 
     /// Stops the running timer. Returns the stopped entry.
@@ -503,19 +565,7 @@ impl Store {
     }
 
     pub fn get_entry(&self, id: Id) -> Result<TimeEntry> {
-        self.conn
-            .query_row(
-                "SELECT id, project_id, description, start_at, end_at, billable, invoice_id,
-                        NULL AS billed_cents
-                 FROM time_entries WHERE id = ?1",
-                [id],
-                row_to_entry,
-            )
-            .optional()?
-            .ok_or(StorageError::NotFound {
-                kind: "time entry",
-                id,
-            })
+        query_entry(&self.conn, id)
     }
 
     /// All entries across projects, newest first. Used by the Time page for the
@@ -1122,6 +1172,33 @@ fn query_project(conn: &Connection, id: Id) -> Result<Project> {
     })
 }
 
+fn query_entry(conn: &Connection, id: Id) -> Result<TimeEntry> {
+    conn.query_row(
+        "SELECT id, project_id, description, start_at, end_at, billable, invoice_id,
+                NULL AS billed_cents
+         FROM time_entries WHERE id = ?1",
+        [id],
+        row_to_entry,
+    )
+    .optional()?
+    .ok_or(StorageError::NotFound {
+        kind: "time entry",
+        id,
+    })
+}
+
+fn query_running_timer(conn: &Connection) -> Result<Option<TimeEntry>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, project_id, description, start_at, end_at, billable, invoice_id,
+                    NULL AS billed_cents
+             FROM time_entries WHERE end_at IS NULL",
+            [],
+            row_to_entry,
+        )
+        .optional()?)
+}
+
 fn unbilled_entries(conn: &Connection, project_id: Id) -> Result<Vec<TimeEntry>> {
     let mut stmt = conn.prepare(
         "SELECT id, project_id, description, start_at, end_at, billable, invoice_id,
@@ -1702,5 +1779,68 @@ mod tests {
         let document = store.invoice_document(id).unwrap();
         assert_eq!(document.currency, "USD");
         assert_eq!(document.client.name, "Acme");
+    }
+
+    #[test]
+    fn continue_from_entry_starts_new_timer_and_switches_active_atomically() {
+        let (mut store, project) = hourly_fixture();
+        let client_id = store.get_project(project).unwrap().client_id;
+        let second_project = store
+            .create_project(client_id, "Branding", BillingType::Hourly, 15_000)
+            .unwrap();
+
+        let non_billable = store
+            .add_manual_entry(project, "  Internal prep  ", 100, 700, false)
+            .unwrap();
+        let invoiced_id = store
+            .add_manual_entry(second_project, "Logo concept", 1_000, 4_600, true)
+            .unwrap();
+        store.create_invoice(second_project, "2026-11-01").unwrap();
+
+        // Continuing a non-billable stopped entry preserves project, trimmed description, and billable=false.
+        let first = store.continue_from_entry(non_billable, 5_000).unwrap();
+        let first_id = match first {
+            ContinueOutcome::Started {
+                entry_id,
+                stopped_previous,
+            } => {
+                assert!(stopped_previous.is_none());
+                entry_id
+            }
+            other => panic!("expected Started, got {other:?}"),
+        };
+        let running = store.running_timer().unwrap().expect("running timer");
+        assert_eq!(running.id, first_id);
+        assert_eq!(running.project_id, project);
+        assert_eq!(running.description, "Internal prep");
+        assert!(!running.billable);
+        assert_eq!(running.start_at, 5_000);
+
+        // Clicking continue on the same task while already running does not split into a 0s fragment.
+        assert!(matches!(
+            store.continue_from_entry(non_billable, 5_000).unwrap(),
+            ContinueOutcome::AlreadyRunning(entry) if entry.id == first_id
+        ));
+
+        // Continuing an invoiced entry on another project stops the running timer and leaves the invoiced entry locked.
+        let switched = store.continue_from_entry(invoiced_id, 5_300).unwrap();
+        match switched {
+            ContinueOutcome::Started {
+                entry_id,
+                stopped_previous,
+            } => {
+                let prev = stopped_previous.expect("previous timer stopped");
+                assert_eq!(prev.id, first_id);
+                assert_eq!(prev.duration_seconds(), Some(300));
+                let active = store.running_timer().unwrap().expect("new active timer");
+                assert_eq!(active.id, entry_id);
+                assert_eq!(active.project_id, second_project);
+                assert_eq!(active.description, "Logo concept");
+                assert!(active.billable);
+                assert_eq!(active.invoice_id, None);
+            }
+            other => panic!("expected Started, got {other:?}"),
+        }
+        assert!(store.get_entry(invoiced_id).unwrap().is_invoiced());
     }
 }
