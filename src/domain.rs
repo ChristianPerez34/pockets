@@ -509,6 +509,145 @@ pub fn format_local_edit_time(secs: i64) -> String {
     }
 }
 
+const MAX_DURATION_SECONDS: i64 = 100_000 * 3_600;
+const DURATION_FORMAT_HINT: &str =
+    "Duration must use units (e.g. 1h 30m, 45m, 1.5h) or H:MM[:SS] (e.g. 1:30).";
+
+/// Formats a non-negative duration in seconds for editing (e.g. `1h 30m`,
+/// `45m`, `35s`). Round-trips losslessly through `parse_duration_seconds`.
+pub fn format_edit_duration(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    let hours = seconds / 3_600;
+    let minutes = (seconds % 3_600) / 60;
+    let secs = seconds % 60;
+    let mut parts = Vec::new();
+    if hours > 0 {
+        parts.push(format!("{hours}h"));
+    }
+    if minutes > 0 {
+        parts.push(format!("{minutes}m"));
+    }
+    if secs > 0 {
+        parts.push(format!("{secs}s"));
+    }
+    if parts.is_empty() {
+        "0m".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn parse_colon_duration(trimmed: &str) -> Result<i64, String> {
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    let (h, m, s) = match parts.as_slice() {
+        [h, m] => (h, m, None),
+        [h, m, s] => (h, m, Some(s)),
+        _ => return Err(DURATION_FORMAT_HINT.to_string()),
+    };
+    let parse_whole = |part: &str| -> Result<i64, String> {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Duration in H:MM[:SS] format must use whole numbers.".to_string());
+        }
+        part.parse::<i64>()
+            .map_err(|_| "Duration is too large.".to_string())
+    };
+    let hours = parse_whole(h)?;
+    let minutes = parse_whole(m)?;
+    let seconds = match s {
+        Some(sec) => parse_whole(sec)?,
+        None => 0,
+    };
+    if !(0..=59).contains(&minutes) || !(0..=59).contains(&seconds) {
+        return Err("Minutes and seconds in H:MM[:SS] must be between 00 and 59.".to_string());
+    }
+    hours
+        .checked_mul(3_600)
+        .and_then(|v| v.checked_add(minutes * 60))
+        .and_then(|v| v.checked_add(seconds))
+        .filter(|v| *v <= MAX_DURATION_SECONDS)
+        .ok_or_else(|| "Duration is too large.".to_string())
+}
+
+/// Parses a human-entered duration (`1h 30m`, `45m`, `1.5h`, `35s`, or
+/// `H:MM[:SS]`) into non-negative whole seconds.
+pub fn parse_duration_seconds(input: &str) -> Result<i64, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Duration cannot be empty (e.g. 1h 30m, 45m, or 1:30).".to_string());
+    }
+    if trimmed.contains(':') {
+        return parse_colon_duration(trimmed);
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut total: i64 = 0;
+    let mut seen = [false; 3];
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let num_start = i;
+        let mut dots = 0;
+        let mut digits = 0;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            if bytes[i] == b'.' {
+                dots += 1;
+            } else {
+                digits += 1;
+            }
+            i += 1;
+        }
+        if digits == 0 || dots > 1 {
+            return Err(DURATION_FORMAT_HINT.to_string());
+        }
+        let num_str = &trimmed[num_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Err(
+                "Include a unit after the number (e.g. 1h, 30m, 1.5h) or use H:MM (e.g. 1:30)."
+                    .to_string(),
+            );
+        }
+        let (unit_idx, unit_secs) = match bytes[i].to_ascii_lowercase() {
+            b'h' => (0, 3_600_f64),
+            b'm' => (1, 60_f64),
+            b's' => (2, 1_f64),
+            _ => return Err(DURATION_FORMAT_HINT.to_string()),
+        };
+        i += 1;
+        if seen[unit_idx] {
+            return Err("Each duration unit (h, m, s) can appear at most once.".to_string());
+        }
+        seen[unit_idx] = true;
+        if i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !bytes[i].is_ascii_digit()
+            && bytes[i] != b'.'
+        {
+            return Err(DURATION_FORMAT_HINT.to_string());
+        }
+        let value: f64 = num_str
+            .parse()
+            .map_err(|_| "Invalid number in duration.".to_string())?;
+        let secs_f = value * unit_secs;
+        if !secs_f.is_finite() || secs_f > MAX_DURATION_SECONDS as f64 {
+            return Err("Duration is too large.".to_string());
+        }
+        let secs = secs_f.round() as i64;
+        total = total
+            .checked_add(secs)
+            .filter(|v| *v <= MAX_DURATION_SECONDS)
+            .ok_or_else(|| "Duration is too large.".to_string())?;
+    }
+    Ok(total)
+}
+
 /// Converts a `YYYY-MM-DD` date plus `HH:MM`/`HH:MM:SS` in the system local
 /// timezone to UTC Unix seconds for storage.
 pub fn local_datetime_to_unix(date: &str, time: &str) -> Result<i64, DomainError> {
@@ -1145,5 +1284,44 @@ mod tests {
             milestone_invoice_lines_for_month(&fixed, &milestones, Some("2026-12")).unwrap();
         assert_eq!(dec_ms.len(), 1);
         assert_eq!(dec_ms[0].source, LineSource::Milestone(11));
+    }
+
+    #[test]
+    fn duration_parsing_and_formatting_cover_units_colon_and_errors() {
+        assert_eq!(parse_duration_seconds("1h 30m"), Ok(5_400));
+        assert_eq!(parse_duration_seconds("1h30m15s"), Ok(5_415));
+        assert_eq!(parse_duration_seconds("  2H  "), Ok(7_200));
+        assert_eq!(parse_duration_seconds("45m"), Ok(2_700));
+        assert_eq!(parse_duration_seconds("90m"), Ok(5_400));
+        assert_eq!(parse_duration_seconds("35s"), Ok(35));
+        assert_eq!(parse_duration_seconds("1.5h"), Ok(5_400));
+        assert_eq!(parse_duration_seconds(".25h"), Ok(900));
+        assert_eq!(parse_duration_seconds("1.5m"), Ok(90));
+        assert_eq!(parse_duration_seconds("0m"), Ok(0));
+        assert_eq!(parse_duration_seconds("1:30"), Ok(5_400));
+        assert_eq!(parse_duration_seconds("0:45"), Ok(2_700));
+        assert_eq!(parse_duration_seconds("0:00:35"), Ok(35));
+        assert_eq!(parse_duration_seconds("25:00"), Ok(90_000));
+
+        for s in [0, 35, 90, 1_800, 3_600, 5_400, 3_605, 3_665] {
+            let formatted = format_edit_duration(s);
+            assert_eq!(parse_duration_seconds(&formatted), Ok(s), "failed for {s}: {formatted}");
+        }
+        assert_eq!(format_edit_duration(0), "0m");
+        assert_eq!(format_edit_duration(35), "35s");
+        assert_eq!(format_edit_duration(3_600), "1h");
+        assert_eq!(format_edit_duration(5_400), "1h 30m");
+
+        assert!(parse_duration_seconds("").is_err());
+        assert!(parse_duration_seconds("   ").is_err());
+        assert!(parse_duration_seconds("-30m").is_err());
+        assert!(parse_duration_seconds("45").is_err());
+        assert!(parse_duration_seconds("1.5").is_err());
+        assert!(parse_duration_seconds("1h 2h").is_err());
+        assert!(parse_duration_seconds("1hours").is_err());
+        assert!(parse_duration_seconds("1:60").is_err());
+        assert!(parse_duration_seconds("1:30:75").is_err());
+        assert!(parse_duration_seconds("1::30").is_err());
+        assert!(parse_duration_seconds("100001h").is_err());
     }
 }

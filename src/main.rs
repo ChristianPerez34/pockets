@@ -71,6 +71,7 @@ enum Field {
     ManualStart,
     ManualEndDate,
     ManualEnd,
+    ManualDuration,
     MilestoneName,
     MilestoneAmount,
     InvoiceDate,
@@ -122,6 +123,8 @@ struct Shell {
     manual_start: String,
     manual_end_date: String,
     manual_end: String,
+    manual_duration: String,
+    manual_use_duration: bool,
     manual_billable: bool,
     editing_entry: Option<domain::Id>,
     selected_timeline_id: Option<domain::Id>,
@@ -262,6 +265,8 @@ impl Shell {
             manual_start: "09:00".to_string(),
             manual_end_date: today.clone(),
             manual_end: "10:00".to_string(),
+            manual_duration: "1h".to_string(),
+            manual_use_duration: false,
             manual_billable: true,
             editing_entry: None,
             selected_timeline_id: None,
@@ -399,6 +404,7 @@ impl Shell {
             Field::ManualStart => &self.manual_start,
             Field::ManualEndDate => &self.manual_end_date,
             Field::ManualEnd => &self.manual_end,
+            Field::ManualDuration => &self.manual_duration,
             Field::MilestoneName => &self.milestone_name,
             Field::MilestoneAmount => &self.milestone_amount,
             Field::InvoiceDate => &self.invoice_issue_date,
@@ -424,6 +430,7 @@ impl Shell {
             Field::ManualStart => &mut self.manual_start,
             Field::ManualEndDate => &mut self.manual_end_date,
             Field::ManualEnd => &mut self.manual_end,
+            Field::ManualDuration => &mut self.manual_duration,
             Field::MilestoneName => &mut self.milestone_name,
             Field::MilestoneAmount => &mut self.milestone_amount,
             Field::InvoiceDate => &mut self.invoice_issue_date,
@@ -546,6 +553,7 @@ impl Shell {
         };
         let input = ui::input_box(active)
             .id(("field-input", field as usize))
+            .debug_selector(move || format!("field-input-{}", field as usize))
             .text_color(if has_value || active {
                 rgb(0x203a34)
             } else {
@@ -570,6 +578,7 @@ impl Shell {
             controls = controls.child(
                 ui::chip_clear()
                     .id(("field-clear", field as usize))
+                    .debug_selector(move || format!("field-clear-{}", field as usize))
                     .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
                     .child("Clear")
                     .on_mouse_down(
@@ -1195,6 +1204,74 @@ impl Shell {
         }
     }
 
+    fn set_manual_duration_mode(&mut self, use_duration: bool) {
+        if self.manual_use_duration == use_duration {
+            return;
+        }
+        if use_duration {
+            if let (Ok(start), Ok(end)) = (
+                parse_local_datetime(&self.manual_date, &self.manual_start),
+                parse_local_datetime(&self.manual_end_date, &self.manual_end),
+            ) && let Ok(secs) = domain::elapsed_seconds(start, end)
+            {
+                self.manual_duration = domain::format_edit_duration(secs);
+            }
+            if matches!(
+                self.active_field,
+                Some(Field::ManualEndDate | Field::ManualEnd)
+            ) {
+                self.active_field = None;
+            }
+        } else {
+            if let (Ok(start), Ok(secs)) = (
+                parse_local_datetime(&self.manual_date, &self.manual_start),
+                domain::parse_duration_seconds(&self.manual_duration),
+            ) && let Some(end) = start.checked_add(secs)
+            {
+                self.manual_end_date = domain::local_date_from_unix(end);
+                self.manual_end = format_edit_time_local(end);
+            }
+            if self.active_field == Some(Field::ManualDuration) {
+                self.active_field = None;
+            }
+        }
+        self.manual_use_duration = use_duration;
+        self.error = None;
+    }
+
+    fn manual_time_preview(&self) -> String {
+        let Ok(start) = parse_local_datetime(&self.manual_date, &self.manual_start) else {
+            return if self.manual_use_duration {
+                "Ends: —".to_string()
+            } else {
+                "Duration: —".to_string()
+            };
+        };
+        if self.manual_use_duration {
+            let Ok(secs) = domain::parse_duration_seconds(&self.manual_duration) else {
+                return "Ends: —".to_string();
+            };
+            let Some(end) = start.checked_add(secs) else {
+                return "Ends: —".to_string();
+            };
+            let start_date = domain::local_date_from_unix(start);
+            let end_date = domain::local_date_from_unix(end);
+            if end_date == start_date {
+                format!("Ends: {}", format_edit_time_local(end))
+            } else {
+                format!("Ends: {end_date} {}", format_edit_time_local(end))
+            }
+        } else {
+            let Ok(end) = parse_local_datetime(&self.manual_end_date, &self.manual_end) else {
+                return "Duration: —".to_string();
+            };
+            match domain::elapsed_seconds(start, end) {
+                Ok(secs) => format!("Duration: {}", domain::format_edit_duration(secs)),
+                Err(_) => "Duration: —".to_string(),
+            }
+        }
+    }
+
     fn save_manual_entry(&mut self) {
         let start = match parse_local_datetime(&self.manual_date, &self.manual_start) {
             Ok(timestamp) => timestamp,
@@ -1203,11 +1280,28 @@ impl Shell {
                 return;
             }
         };
-        let end = match parse_local_datetime(&self.manual_end_date, &self.manual_end) {
-            Ok(timestamp) => timestamp,
-            Err(error) => {
-                self.error = Some(error);
-                return;
+        let end = if self.manual_use_duration {
+            let duration_secs = match domain::parse_duration_seconds(&self.manual_duration) {
+                Ok(secs) => secs,
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            };
+            match start.checked_add(duration_secs) {
+                Some(timestamp) => timestamp,
+                None => {
+                    self.error = Some("Duration is too large.".to_string());
+                    return;
+                }
+            }
+        } else {
+            match parse_local_datetime(&self.manual_end_date, &self.manual_end) {
+                Ok(timestamp) => timestamp,
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
             }
         };
         let Some(project_id) = self.selected_project_id else {
@@ -1270,6 +1364,7 @@ impl Shell {
             self.manual_start = format_edit_time_local(entry.start_at);
             self.manual_end_date = domain::local_date_from_unix(end);
             self.manual_end = format_edit_time_local(end);
+            self.manual_duration = domain::format_edit_duration(end.saturating_sub(entry.start_at));
             self.manual_billable = entry.billable;
             self.active_field = None;
             self.error = None;
@@ -1284,6 +1379,7 @@ impl Shell {
         self.manual_start = "09:00".to_string();
         self.manual_end_date = today;
         self.manual_end = "10:00".to_string();
+        self.manual_duration = "1h".to_string();
         self.manual_billable = true;
         self.active_field = None;
         self.error = None;
@@ -3169,6 +3265,7 @@ impl Shell {
             manual_actions_right = manual_actions_right.child(
                 ui::btn_secondary_compact()
                     .id("entry-cancel-edit")
+                    .debug_selector(|| "time-entry-cancel".to_string())
                     .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
                     .child("Cancel")
                     .on_mouse_down(
@@ -3183,6 +3280,7 @@ impl Shell {
         manual_actions_right = manual_actions_right.child(
             ui::btn_primary_compact()
                 .id("manual-save")
+                .debug_selector(|| "time-manual-save".to_string())
                 .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
                 .child(if self.editing_entry.is_some() {
                     "Save changes"
@@ -3197,6 +3295,76 @@ impl Shell {
                     }),
                 ),
         );
+
+        let mode_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        ui::filter_chip("manual-mode-end", !self.manual_use_duration)
+                            .debug_selector(|| "time-manual-mode-end".to_string())
+                            .child("End date & time")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.set_manual_duration_mode(false);
+                                    this.focus_root(window);
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(
+                        ui::filter_chip("manual-mode-duration", self.manual_use_duration)
+                            .debug_selector(|| "time-manual-mode-duration".to_string())
+                            .child("Duration")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.set_manual_duration_mode(true);
+                                    this.focus_root(window);
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "time-manual-preview".to_string())
+                    .text_size(px(12.))
+                    .text_color(rgb(ui::INK_MUTED))
+                    .child(self.manual_time_preview()),
+            );
+
+        let end_or_duration_row = if self.manual_use_duration {
+            div().child(self.text_field(
+                "Duration (e.g. 1h 30m, 45m, 1.5h, 1:30)",
+                Field::ManualDuration,
+                cx,
+            ))
+        } else {
+            div()
+                .flex()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(self.text_field("End date", Field::ManualEndDate, cx)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(self.text_field("End time (HH:MM[:SS])", Field::ManualEnd, cx)),
+                )
+        };
 
         let manual_form = div()
             .flex()
@@ -3220,23 +3388,8 @@ impl Shell {
                             .child(self.text_field("Start time (HH:MM[:SS])", Field::ManualStart, cx)),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.text_field("End date", Field::ManualEndDate, cx)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.text_field("End time (HH:MM[:SS])", Field::ManualEnd, cx)),
-                    ),
-            )
+            .child(mode_row)
+            .child(end_or_duration_row)
             .child(
                 div()
                     .flex()
@@ -7193,6 +7346,80 @@ mod shell_tests {
     }
 
     #[test]
+    fn editing_and_adding_entries_by_duration_updates_end_and_preserves_start() {
+        let mut app = shell();
+        app.business_name = "Acme Studio".to_string();
+        app.save_settings();
+        app.client_name = "Northwind".to_string();
+        app.save_client();
+        app.project_name = "Website".to_string();
+        app.project_rate = "120.00".to_string();
+        app.create_project();
+        let project_id = app.selected_project_id.expect("project");
+
+        let start = domain::local_datetime_to_unix("2024-03-04", "09:15").unwrap();
+        let id = app
+            .store
+            .as_ref()
+            .unwrap()
+            .add_manual_entry(project_id, "Architecture", start, start + 5_400, true)
+            .unwrap();
+        app.refresh();
+
+        app.begin_edit_entry(id);
+        assert_eq!(app.manual_duration, "1h 30m");
+        assert_eq!(app.manual_time_preview(), "Duration: 1h 30m");
+
+        app.set_manual_duration_mode(true);
+        assert!(app.manual_use_duration);
+        assert_eq!(app.manual_time_preview(), "Ends: 10:45");
+
+        // Invalid duration without unit reports a helpful error and leaves entry intact.
+        app.manual_duration = "45".to_string();
+        app.save_manual_entry();
+        assert!(app.error.is_some());
+        assert_eq!(app.editing_entry, Some(id));
+        assert_eq!(app.all_entries[0].duration_seconds(), Some(5_400));
+
+        // Tweak duration to 2h 15m -> saves end at 11:30 while keeping start at 09:15.
+        app.manual_duration = "2h 15m".to_string();
+        assert_eq!(app.manual_time_preview(), "Ends: 11:30");
+        app.save_manual_entry();
+        assert!(app.error.is_none(), "{}", error_text(&app));
+        assert_eq!(app.editing_entry, None);
+        assert_eq!(app.all_entries[0].start_at, start);
+        assert_eq!(app.all_entries[0].duration_seconds(), Some(8_100));
+
+        // Duration mode stays active for manual add; crossing midnight updates preview and end date.
+        assert!(app.manual_use_duration);
+        app.manual_description = "Late deploy".to_string();
+        app.manual_date = "2024-03-04".to_string();
+        app.manual_start = "23:00".to_string();
+        app.manual_duration = "2h 30m".to_string();
+        assert_eq!(app.manual_time_preview(), "Ends: 2024-03-05 01:30");
+
+        // Switching back to End date & time syncs End date and End time.
+        app.set_manual_duration_mode(false);
+        assert_eq!(app.manual_end_date, "2024-03-05");
+        assert_eq!(app.manual_end, "01:30");
+
+        app.set_manual_duration_mode(true);
+        app.save_manual_entry();
+        assert!(app.error.is_none(), "{}", error_text(&app));
+        assert_eq!(app.all_entries.len(), 2);
+        let added = app
+            .all_entries
+            .iter()
+            .find(|e| e.description == "Late deploy")
+            .expect("added entry");
+        assert_eq!(added.duration_seconds(), Some(9_000));
+        assert_eq!(
+            domain::local_date_from_unix(added.end_at.unwrap()),
+            "2024-03-05"
+        );
+    }
+
+    #[test]
     fn updating_project_rate_keeps_invoiced_billed_amounts_fixed() {
         let mut app = shell();
         app.business_name = "Acme Studio".to_string();
@@ -8449,6 +8676,130 @@ mod ui_click_tests {
             assert_eq!(s.error, None);
             assert_eq!(s.invoices.len(), 2);
             assert!(s.all_entries.iter().find(|e| e.id == dec_id).unwrap().is_invoiced());
+        });
+    }
+
+    #[test]
+    fn editing_and_adding_time_by_duration_works_via_clicks() {
+        let mut cx = TestAppContext::single();
+        let (shell, mut visual) = open_shell_sized(&mut cx, WINDOW_W, 1280.0);
+
+        let today_start = domain::local_day_start_unix(storage::now_unix());
+        let entry_id = visual.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.business_name = "Acme Studio".to_string();
+                shell.save_settings();
+                shell.client_name = "Northwind".to_string();
+                shell.save_client();
+                shell.project_name = "Website".to_string();
+                shell.project_rate = "120.00".to_string();
+                shell.create_project();
+                let website = shell.selected_project_id.expect("website");
+                let id = shell
+                    .store
+                    .as_ref()
+                    .expect("store")
+                    .add_manual_entry(
+                        website,
+                        "Design review",
+                        today_start + 9 * 3_600,
+                        today_start + 10 * 3_600,
+                        true,
+                    )
+                    .unwrap();
+                shell.navigate_to(Page::Time);
+                shell.refresh();
+                cx.notify();
+                id
+            })
+        });
+        visual.run_until_parked();
+
+        assert_eq!(entry_id, 1);
+        assert_eq!(Field::ManualDescription as usize, 12);
+        assert_eq!(Field::ManualDuration as usize, 17);
+
+        let click_selector = |visual: &mut VisualTestContext, selector: &'static str| {
+            for _ in 0..8 {
+                let bounds = visual.debug_bounds(selector).expect(selector);
+                if f32::from(bounds.bottom()) <= 1270.0 {
+                    click(
+                        visual,
+                        f32::from(bounds.center().x),
+                        f32::from(bounds.center().y),
+                    );
+                    return;
+                }
+                scroll_content(visual, 8);
+            }
+            let bounds = visual.debug_bounds(selector).expect(selector);
+            click(
+                visual,
+                f32::from(bounds.center().x),
+                f32::from(bounds.center().y),
+            );
+        };
+
+        // 1) Open inline edit on entry 1 -> switch to Duration mode -> change 1h to 1h 45m -> save.
+        click_selector(&mut visual, "time-entry-edit-1");
+        assert!(visual.debug_bounds("time-inline-edit").is_some());
+        click_selector(&mut visual, "time-manual-mode-duration");
+
+        click_selector(&mut visual, "field-clear-17");
+        click_selector(&mut visual, "field-input-17");
+        visual.simulate_input("1h 45m");
+        visual.run_until_parked();
+
+        visual.update(|_, cx| {
+            let s = shell.read(cx);
+            assert!(s.manual_use_duration);
+            assert_eq!(s.manual_duration, "1h 45m");
+            assert_eq!(s.manual_time_preview(), "Ends: 10:45");
+        });
+
+        click_selector(&mut visual, "time-manual-save");
+        visual.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.error, None);
+            assert_eq!(s.editing_entry, None);
+            assert_eq!(s.all_entries.len(), 1);
+            assert_eq!(s.all_entries[0].duration_seconds(), Some(6_300));
+            assert_eq!(s.all_entries[0].start_at, today_start + 9 * 3_600);
+        });
+
+        // 2) Add manual time card stays in Duration mode and sits cleanly next to project card.
+        let project_b = visual.debug_bounds("time-project-card").expect("project card");
+        let manual_b = visual.debug_bounds("time-manual-card").expect("manual card");
+        assert!(f32::from(project_b.right()) < f32::from(manual_b.left()));
+
+        click_selector(&mut visual, "field-input-12");
+        visual.simulate_input("Quick polish");
+        visual.run_until_parked();
+
+        click_selector(&mut visual, "field-clear-17");
+        click_selector(&mut visual, "field-input-17");
+        visual.simulate_input("45m");
+        visual.run_until_parked();
+
+        click_selector(&mut visual, "time-manual-save");
+        visual.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.error, None);
+            assert_eq!(s.all_entries.len(), 2);
+            let added = s
+                .all_entries
+                .iter()
+                .find(|e| e.description == "Quick polish")
+                .expect("added entry");
+            assert_eq!(added.duration_seconds(), Some(2_700));
+        });
+
+        // 3) Switching back to End date & time restores the end fields via click.
+        click_selector(&mut visual, "time-manual-mode-end");
+        visual.update(|_, cx| {
+            let s = shell.read(cx);
+            assert!(!s.manual_use_duration);
+            assert_eq!(s.manual_end, "10:00");
         });
     }
 
