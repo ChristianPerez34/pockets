@@ -12,9 +12,35 @@ use std::{
 use chrono::TimeZone;
 use gpui::{
     App, Application, AssetSource, AsyncWindowContext, Context, FocusHandle, FontWeight,
-    InteractiveElement, KeyDownEvent, MouseButton, Render, SharedString, Window, WindowOptions, div,
-    prelude::*, px, rgb, rgba,
+    InteractiveElement, KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton, Render,
+    SharedString, SystemMenuType, Window, WindowOptions, actions, div, prelude::*, px, rgb, rgba,
 };
+
+actions!(pockets, [ToggleFullscreen, Quit]);
+
+fn setup_app(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
+        KeyBinding::new("cmd-q", Quit, None),
+    ]);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    // Native menu bar so the app behaves like any other macOS app: real
+    // Quit, and a discoverable standard fullscreen toggle.
+    cx.set_menus(vec![
+        Menu {
+            name: "Pockets".into(),
+            items: vec![
+                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("Quit Pockets", Quit),
+            ],
+        },
+        Menu {
+            name: "View".into(),
+            items: vec![MenuItem::action("Toggle Full Screen", ToggleFullscreen)],
+        },
+    ]);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -5288,8 +5314,13 @@ impl Render for Shell {
             .size_full()
             .bg(rgb(0xf4f6f4))
             .flex()
-            .on_key_down(cx.listener(|this, event, _window, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 this.handle_key(event, cx);
+            }))
+            .on_action(cx.listener(|_, _: &ToggleFullscreen, window, cx| {
+                // Standard macOS fullscreen toggle (^⌘F), also in the View menu.
+                window.toggle_fullscreen();
+                cx.notify();
             }))
             .child(sidebar)
             .child(main);
@@ -6309,13 +6340,27 @@ fn main() {
                 format!("Database unavailable: {error}"),
             ),
         };
-        cx.open_window(WindowOptions::default(), move |window, cx| {
+        cx.activate(true);
+        setup_app(cx);
+        cx.open_window(
+            WindowOptions {
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("Pockets".into()),
+                    ..Default::default()
+                }),
+                // Keep AppKit's default tabbing behavior. GPUI disables
+                // automatic window tabbing process-wide when this is None;
+                // restoring the default keeps the window a standard macOS
+                // citizen (tab group membership, fullscreen titlebar reveal).
+                tabbing_identifier: Some("pockets".to_string()),
+                ..Default::default()
+            },
+            move |window, cx| {
             let entity = cx.new(move |cx| Shell::new(store, data_dir, db_status, cx));
             entity.read(cx).focus_root(window);
             entity
         })
         .expect("failed to open window");
-        cx.activate(true);
     });
 }
 
@@ -7723,6 +7768,9 @@ mod ui_click_tests {
         bounds: Option<Bounds<Pixels>>,
     ) -> (Entity<Shell>, VisualTestContext) {
         let mut shell = None;
+        // Mirror main(): key bindings, actions, and menus must exist or the
+        // fullscreen shortcut under test has nothing to dispatch through.
+        cx.update(setup_app);
         let handle = cx.update(|cx| {
             cx.open_window(
                 WindowOptions {
@@ -8003,6 +8051,34 @@ mod ui_click_tests {
                 "shortcut {stroke} should open {expected:?} and clear focus"
             );
         }
+    }
+
+    #[test]
+    fn fullscreen_shortcut_toggles_like_the_green_traffic_light() {
+        let mut cx = TestAppContext::single();
+        let (shell, mut visual) = open_shell(&mut cx);
+
+        // Ctrl-Cmd-F is the standard macOS fullscreen toggle; it must not
+        // disturb the page or field focus.
+        click(&mut visual, FORM_CLICK_X, FIELD_BUSINESS_NAME_Y);
+        assert_eq!(state(&mut visual, &shell).1, Some(Field::BusinessName));
+        assert!(!visual.update(|window, _| window.is_fullscreen()));
+
+        visual.simulate_keystrokes("ctrl-cmd-f");
+        visual.run_until_parked();
+        assert!(visual.update(|window, _| window.is_fullscreen()));
+        assert_eq!(state(&mut visual, &shell).1, Some(Field::BusinessName));
+
+        // Esc keeps its standard meaning (blur the field), even in fullscreen.
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert!(visual.update(|window, _| window.is_fullscreen()));
+        assert_eq!(state(&mut visual, &shell).1, None);
+
+        visual.simulate_keystrokes("ctrl-cmd-f");
+        visual.run_until_parked();
+        assert!(!visual.update(|window, _| window.is_fullscreen()));
+        assert_eq!(state(&mut visual, &shell).0, Page::Settings);
     }
 
     #[test]
