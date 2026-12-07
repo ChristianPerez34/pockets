@@ -564,6 +564,26 @@ impl Store {
         Ok(())
     }
 
+    /// Deletes a stopped, uninvoiced entry. Invoiced entries are rejected and
+    /// the running timer must be stopped first (same guards as `update_entry`).
+    pub fn delete_entry(&self, id: Id) -> Result<()> {
+        let existing = self.get_entry(id)?;
+        existing.ensure_editable()?;
+        if existing.is_running() {
+            return Err(StorageError::Conflict(
+                "running timer must be stopped first",
+            ));
+        }
+        let changed = self.conn.execute(
+            "DELETE FROM time_entries WHERE id = ?1 AND invoice_id IS NULL",
+            params![id],
+        )?;
+        if changed != 1 {
+            return Err(StorageError::Conflict("time entry"));
+        }
+        Ok(())
+    }
+
     pub fn get_entry(&self, id: Id) -> Result<TimeEntry> {
         query_entry(&self.conn, id)
     }
@@ -1455,6 +1475,40 @@ mod tests {
         assert!(matches!(
             store.update_entry(entry, "changed", 0, 2 * HOUR, true),
             Err(StorageError::Domain(DomainError::EntryLocked(_)))
+        ));
+    }
+
+    #[test]
+    fn delete_entry_removes_stopped_uninvoiced_entry() {
+        let (store, project) = hourly_fixture();
+        let entry = store
+            .add_manual_entry(project, "a", 0, HOUR, true)
+            .unwrap();
+        store.delete_entry(entry).unwrap();
+        assert!(matches!(
+            store.get_entry(entry),
+            Err(StorageError::NotFound { .. })
+        ));
+        assert!(store.list_all_entries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_entry_rejects_invoiced_and_running() {
+        let (mut store, project) = hourly_fixture();
+        let invoiced = store
+            .add_manual_entry(project, "a", 0, HOUR, true)
+            .unwrap();
+        store.create_invoice(project, "2026-11-01").unwrap();
+        assert!(matches!(
+            store.delete_entry(invoiced),
+            Err(StorageError::Domain(DomainError::EntryLocked(_)))
+        ));
+
+        store.start_timer(project, "running", 10 * DAY).unwrap();
+        let running = store.running_timer().unwrap().expect("running timer");
+        assert!(matches!(
+            store.delete_entry(running.id),
+            Err(StorageError::Conflict(_))
         ));
     }
 

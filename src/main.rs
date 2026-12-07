@@ -127,6 +127,7 @@ struct Shell {
     manual_use_duration: bool,
     manual_billable: bool,
     editing_entry: Option<domain::Id>,
+    confirm_delete_entry: Option<domain::Id>,
     selected_timeline_id: Option<domain::Id>,
     milestone_name: String,
     milestone_amount: String,
@@ -269,6 +270,7 @@ impl Shell {
             manual_use_duration: false,
             manual_billable: true,
             editing_entry: None,
+            confirm_delete_entry: None,
             selected_timeline_id: None,
             milestone_name: String::new(),
             milestone_amount: "0.00".to_string(),
@@ -1373,6 +1375,9 @@ impl Shell {
 
     fn cancel_entry_edit(&mut self) {
         self.editing_entry = None;
+        if self.confirm_delete_entry.is_some() {
+            self.confirm_delete_entry = None;
+        }
         self.manual_description.clear();
         let today = domain::local_date_from_unix(storage::now_unix());
         self.manual_date = today.clone();
@@ -1383,6 +1388,98 @@ impl Shell {
         self.manual_billable = true;
         self.active_field = None;
         self.error = None;
+    }
+
+    fn request_delete_entry(&mut self, id: domain::Id) {
+        if let Some(entry) = self.all_entries.iter().find(|item| item.id == id) {
+            if entry.is_running() || entry.is_invoiced() {
+                return;
+            }
+        } else if self
+            .running_timer
+            .as_ref()
+            .is_none_or(|timer| timer.id != id)
+        {
+            return;
+        }
+        self.confirm_delete_entry = Some(id);
+        self.error = None;
+    }
+
+    fn cancel_delete_entry(&mut self) {
+        self.confirm_delete_entry = None;
+        self.error = None;
+    }
+
+    fn confirm_delete_entry(&mut self) {
+        let Some(id) = self.confirm_delete_entry else {
+            return;
+        };
+        let result = match self.store.as_ref() {
+            Some(store) => store.delete_entry(id),
+            None => {
+                self.error = Some(self.db_status.clone());
+                return;
+            }
+        };
+        match result {
+            Ok(()) => {
+                if self.editing_entry == Some(id) {
+                    self.editing_entry = None;
+                    self.manual_description.clear();
+                    let today = domain::local_date_from_unix(storage::now_unix());
+                    self.manual_date = today.clone();
+                    self.manual_start = "09:00".to_string();
+                    self.manual_end_date = today;
+                    self.manual_end = "10:00".to_string();
+                    self.manual_duration = "1h".to_string();
+                    self.manual_billable = true;
+                    self.active_field = None;
+                }
+                if self.selected_timeline_id == Some(id) {
+                    self.selected_timeline_id = None;
+                }
+                self.confirm_delete_entry = None;
+                self.error = None;
+                self.refresh();
+                self.status = Some("Time entry deleted.".to_string());
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn toggle_entry_billable(&mut self, id: domain::Id) {
+        let Some(entry) = self.all_entries.iter().find(|item| item.id == id).cloned() else {
+            return;
+        };
+        if entry.is_running() || entry.is_invoiced() {
+            return;
+        }
+        let Some(end) = entry.end_at else {
+            return;
+        };
+        let result = match self.store.as_ref() {
+            Some(store) => store.update_entry(id, &entry.description, entry.start_at, end, !entry.billable),
+            None => {
+                self.error = Some(self.db_status.clone());
+                return;
+            }
+        };
+        match result {
+            Ok(()) => {
+                if self.editing_entry == Some(id) {
+                    self.manual_billable = !entry.billable;
+                }
+                self.error = None;
+                self.refresh();
+                self.status = Some(if entry.billable {
+                    "Time entry marked as non-billable.".to_string()
+                } else {
+                    "Time entry marked as billable.".to_string()
+                });
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
     }
 
     fn create_invoice(&mut self) {
@@ -3260,8 +3357,53 @@ impl Shell {
                 }),
             );
 
-        let mut manual_actions_right = div().flex().items_center().gap_2().flex_shrink_0();
-        if self.editing_entry.is_some() {
+        let mut manual_actions_right = div().flex().flex_wrap().items_center().justify_end().gap_2().flex_shrink_0();
+        if let Some(editing_id) = self.editing_entry {
+            if self.confirm_delete_entry == Some(editing_id) {
+                manual_actions_right = manual_actions_right.child(
+                    ui::btn_danger_compact()
+                        .id("entry-delete-confirm-inline")
+                        .debug_selector(|| "time-entry-delete-confirm-inline".to_string())
+                        .active(|style| style.bg(rgb(ui::DANGER_PRESS)))
+                        .child("Confirm delete")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.confirm_delete_entry();
+                                cx.notify();
+                            }),
+                        ),
+                );
+                manual_actions_right = manual_actions_right.child(
+                    ui::btn_secondary_compact()
+                        .id("entry-delete-keep-inline")
+                        .debug_selector(|| "time-entry-delete-keep-inline".to_string())
+                        .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                        .child("Keep")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.cancel_delete_entry();
+                                cx.notify();
+                            }),
+                        ),
+                );
+            } else {
+                manual_actions_right = manual_actions_right.child(
+                    ui::btn_danger_compact()
+                        .id("entry-delete-inline")
+                        .debug_selector(|| "time-entry-delete-inline".to_string())
+                        .active(|style| style.bg(rgb(ui::DANGER_PRESS)))
+                        .child("Delete")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.request_delete_entry(editing_id);
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
             manual_actions_right = manual_actions_right.child(
                 ui::btn_secondary_compact()
                     .id("entry-cancel-edit")
@@ -3647,9 +3789,9 @@ impl Shell {
                     let fill_w =
                         (duration_secs as f32 / max_entry_secs as f32 * 72.).clamp(4., 72.);
                     let mut actions = div()
-                        .w(px(148.))
                         .flex_shrink_0()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_end()
                         .gap_2();
@@ -3668,6 +3810,70 @@ impl Shell {
                                     }),
                                 ),
                         );
+                        let billable_label = if entry.billable {
+                            "Non-billable"
+                        } else {
+                            "Billable"
+                        };
+                        actions = actions.child(
+                            ui::btn_secondary_compact()
+                                .id(("entry-billable", id as u64))
+                                .debug_selector(move || format!("time-entry-billable-{id}"))
+                                .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                                .child(billable_label)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.toggle_entry_billable(id);
+                                        cx.notify();
+                                    }),
+                                ),
+                        );
+                        if self.confirm_delete_entry == Some(id) {
+                            actions = actions.child(
+                                ui::btn_danger_compact()
+                                    .id(("entry-delete-confirm", id as u64))
+                                    .debug_selector(move || format!("time-entry-delete-confirm-{id}"))
+                                    .active(|style| style.bg(rgb(ui::DANGER_PRESS)))
+                                    .child("Confirm delete")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.confirm_delete_entry();
+                                            cx.notify();
+                                        }),
+                                    ),
+                            );
+                            actions = actions.child(
+                                ui::btn_secondary_compact()
+                                    .id(("entry-delete-keep", id as u64))
+                                    .debug_selector(move || format!("time-entry-delete-keep-{id}"))
+                                    .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                                    .child("Keep")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.cancel_delete_entry();
+                                            cx.notify();
+                                        }),
+                                    ),
+                            );
+                        } else {
+                            actions = actions.child(
+                                ui::btn_danger_compact()
+                                    .id(("entry-delete", id as u64))
+                                    .debug_selector(move || format!("time-entry-delete-{id}"))
+                                    .active(|style| style.bg(rgb(ui::DANGER_PRESS)))
+                                    .child("Delete")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.request_delete_entry(id);
+                                            cx.notify();
+                                        }),
+                                    ),
+                            );
+                        }
                     }
                     if is_running_match {
                         actions = actions.child(
@@ -3693,7 +3899,9 @@ impl Shell {
                     let right = div()
                         .flex_shrink_0()
                         .flex()
+                        .flex_wrap()
                         .items_center()
+                        .justify_end()
                         .gap_3()
                         .child(
                             div()
@@ -3921,7 +4129,7 @@ impl Shell {
                         self.project_label(entry.project_id),
                         time_range
                     );
-                    let mut actions = div().flex().items_center().gap_2().flex_shrink_0();
+                    let mut actions = div().flex().flex_wrap().items_center().justify_end().gap_2().flex_shrink_0();
                     if task_matches_running(entry, self.running_timer.as_ref()) {
                         actions = actions.child(
                             ui::pill(ui::LIVE_BG, ui::LIVE_FG).child("● Running".to_string()),
@@ -3956,6 +4164,71 @@ impl Shell {
                                     }),
                                 ),
                         );
+                        let timeline_billable = if entry.billable {
+                            "Non-billable"
+                        } else {
+                            "Billable"
+                        };
+                        actions = actions.child(
+                            ui::btn_secondary_compact()
+                                .id(("timeline-billable", id as u64))
+                                .debug_selector(move || format!("time-strip-billable-{id}"))
+                                .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                                .child(timeline_billable)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.toggle_entry_billable(id);
+                                        cx.notify();
+                                    }),
+                                ),
+                        );
+                        if self.confirm_delete_entry == Some(id) {
+                            actions = actions.child(
+                                ui::btn_danger_compact()
+                                    .id(("timeline-delete-confirm", id as u64))
+                                    .debug_selector(move || {
+                                        format!("time-strip-delete-confirm-{id}")
+                                    })
+                                    .active(|style| style.bg(rgb(ui::DANGER_PRESS)))
+                                    .child("Confirm delete")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.confirm_delete_entry();
+                                            cx.notify();
+                                        }),
+                                    ),
+                            );
+                            actions = actions.child(
+                                ui::btn_secondary_compact()
+                                    .id(("timeline-delete-keep", id as u64))
+                                    .active(|style| style.bg(rgb(ui::SECONDARY_PRESS)))
+                                    .child("Keep")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.cancel_delete_entry();
+                                            cx.notify();
+                                        }),
+                                    ),
+                            );
+                        } else {
+                            actions = actions.child(
+                                ui::btn_danger_compact()
+                                    .id(("timeline-delete", id as u64))
+                                    .debug_selector(move || format!("time-strip-delete-{id}"))
+                                    .active(|style| style.bg(rgb(ui::DANGER_PRESS)))
+                                    .child("Delete")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.request_delete_entry(id);
+                                            cx.notify();
+                                        }),
+                                    ),
+                            );
+                        }
                     }
                     div()
                         .p_3()
@@ -4349,7 +4622,7 @@ impl Shell {
             div()
                 .text_size(px(12.))
                 .text_color(rgb(ui::INK_MUTED))
-                .child("Invoiced entries are locked from editing (you can still continue them as a new timer). Cancel a draft invoice to release entries."),
+                .child("Invoiced entries are locked from editing or deleting (you can still continue them as a new timer). Cancel a draft invoice to release entries."),
         );
 
         let project_card = ui::card()
@@ -7302,6 +7575,82 @@ mod shell_tests {
         app.begin_edit_entry(other);
         assert_eq!(app.editing_entry, Some(other));
         assert_eq!(app.selected_project_id, Some(first_project));
+    }
+
+    #[test]
+    fn time_entry_can_be_marked_non_billable_and_deleted_with_confirm() {
+        let mut app = shell();
+        app.business_name = "Acme Studio".to_string();
+        app.save_settings();
+        app.client_name = "Northwind".to_string();
+        app.save_client();
+        app.project_name = "Website".to_string();
+        app.project_rate = "100.00".to_string();
+        app.create_project();
+
+        app.manual_description = "Design".to_string();
+        app.manual_date = "2024-03-04".to_string();
+        app.manual_start = "09:00".to_string();
+        app.manual_end_date = "2024-03-04".to_string();
+        app.manual_end = "10:00".to_string();
+        app.manual_billable = true;
+        app.save_manual_entry();
+        assert!(app.error.is_none(), "{}", error_text(&app));
+        let id = app.all_entries[0].id;
+        assert!(app.all_entries[0].billable);
+
+        // One-click toggle flips billability without opening the editor.
+        app.toggle_entry_billable(id);
+        assert!(app.error.is_none(), "{}", error_text(&app));
+        assert!(!app.all_entries[0].billable);
+        assert_eq!(app.status.as_deref(), Some("Time entry marked as non-billable."));
+        app.toggle_entry_billable(id);
+        assert!(app.all_entries[0].billable);
+
+        // Delete needs two steps: request arms the confirm, confirm removes it.
+        app.request_delete_entry(id);
+        assert_eq!(app.confirm_delete_entry, Some(id));
+        assert_eq!(app.all_entries.len(), 1);
+        app.cancel_delete_entry();
+        assert_eq!(app.confirm_delete_entry, None);
+        assert_eq!(app.all_entries.len(), 1);
+
+        app.request_delete_entry(id);
+        app.confirm_delete_entry();
+        assert!(app.error.is_none(), "{}", error_text(&app));
+        assert_eq!(app.all_entries.len(), 0);
+        assert_eq!(app.status.as_deref(), Some("Time entry deleted."));
+    }
+
+    #[test]
+    fn invoiced_and_running_entries_cannot_be_deleted_or_toggled() {
+        let mut app = shell();
+        app.business_name = "Acme Studio".to_string();
+        app.save_settings();
+        app.client_name = "Northwind".to_string();
+        app.save_client();
+        app.project_name = "Website".to_string();
+        app.project_rate = "100.00".to_string();
+        app.create_project();
+
+        app.manual_description = "Design".to_string();
+        app.manual_date = "2024-03-04".to_string();
+        app.manual_start = "09:00".to_string();
+        app.manual_end_date = "2024-03-04".to_string();
+        app.manual_end = "10:00".to_string();
+        app.manual_billable = true;
+        app.save_manual_entry();
+        let id = app.all_entries[0].id;
+        app.create_invoice();
+        assert!(app.error.is_none(), "{}", error_text(&app));
+
+        // Locked entries ignore delete requests and billable toggles.
+        app.request_delete_entry(id);
+        assert_eq!(app.confirm_delete_entry, None);
+        app.toggle_entry_billable(id);
+        assert!(app.all_entries[0].billable);
+        app.confirm_delete_entry();
+        assert_eq!(app.all_entries.len(), 1);
     }
 
     #[test]

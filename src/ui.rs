@@ -354,6 +354,26 @@ pub fn btn_secondary_compact() -> Div {
         .hover(|s| s.bg(rgb(SECONDARY_HOVER)))
 }
 
+pub fn btn_danger_compact() -> Div {
+    div()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(DANGER_BG))
+        .text_color(rgb(DANGER_TEXT))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .border_1()
+        .border_color(rgb(0xf0c4c0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .hover(|s| s.bg(rgb(0xf9d9d6)))
+}
+
 pub fn btn_continue() -> Div {
     div()
         .px_2()
