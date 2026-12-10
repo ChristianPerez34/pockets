@@ -3,3 +3,4 @@
 /pockets.db-shm
 /pockets.db-wal
 /.gospel
+.DS_Store
