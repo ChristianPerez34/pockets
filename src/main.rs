@@ -1643,18 +1643,44 @@ impl Shell {
             .unwrap_or_else(|| format!("draft-{}", document.invoice.id));
         let filename = safe_filename(&filename_source);
         let path = directory.join(format!("{filename}.html"));
-        match fs::write(
+        if let Err(error) = fs::write(
             &path,
             invoice_html(&document, &self.all_entries, &self.all_milestones),
         ) {
-            Ok(()) => {
+            self.error = Some(format!("Could not export invoice: {error}"));
+            return;
+        }
+        // ponytail: also emit Nuvems-generator JSON next to the HTML; fixed-price
+        // invoices have no hours so they export HTML-only with a reason.
+        match nuvems_json(&document) {
+            Ok(json) => {
+                let json_path = directory.join(format!("{filename}.nuvems.json"));
+                match fs::write(&json_path, json) {
+                    Ok(()) => {
+                        self.error = None;
+                        self.status = Some(format!(
+                            "Invoice HTML exported to {}. Nuvems JSON to {}. Render PDF with: cargo run --manifest-path <invoice-generator>/Cargo.toml -- {}",
+                            path.display(),
+                            json_path.display(),
+                            json_path.display()
+                        ));
+                    }
+                    Err(error) => {
+                        self.error = None;
+                        self.status = Some(format!(
+                            "Invoice HTML exported to {}. Nuvems JSON skipped: {error}.",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+            Err(reason) => {
                 self.error = None;
                 self.status = Some(format!(
-                    "Invoice HTML exported to {}. Open it in a browser and print/save as PDF.",
+                    "Invoice HTML exported to {}. Nuvems JSON skipped: {reason}.",
                     path.display()
                 ));
             }
-            Err(error) => self.error = Some(format!("Could not export invoice: {error}")),
         }
     }
 
@@ -5321,7 +5347,7 @@ impl Shell {
                 ui::btn_primary()
                     .id("invoice-export")
                     .active(|style| style.bg(rgb(ui::PRIMARY_PRESS)))
-                    .child("Export invoice HTML")
+                    .child("Export invoice (HTML + Nuvems JSON)")
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -6634,6 +6660,102 @@ fn html_escape(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// Minimal JSON string escaping (no new deps).
+fn json_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Nuvems-generator JSON for an hourly invoice. Pockets tracks one billed
+/// duration per line (no actual-vs-billed split), so actual == billed.
+/// Fixed-price lines carry no hours and are rejected with a reason.
+fn nuvems_json(document: &storage::InvoiceDocument) -> Result<String, String> {
+    if document.business_name.trim().is_empty() {
+        return Err("set your business name in Settings first".to_string());
+    }
+    if document.client.name.trim().is_empty() {
+        return Err("client name is empty".to_string());
+    }
+    if document.project.name.trim().is_empty() {
+        return Err("project name is empty".to_string());
+    }
+    if document.lines.is_empty() {
+        return Err("invoice has no lines".to_string());
+    }
+    let mut items = Vec::with_capacity(document.lines.len());
+    for line in &document.lines {
+        let Some(secs) = line.quantity_seconds else {
+            return Err(
+                "fixed-price milestones have no hours; Nuvems export needs an hourly project"
+                    .to_string(),
+            );
+        };
+        if secs < 0 {
+            return Err("negative line duration".to_string());
+        }
+        // ponytail: 2-decimal hours match the Nuvems schema; 1s rounding drift max.
+        let hours = ((secs as f64 / 3_600.0) * 100.0).round() / 100.0;
+        let description = if line.description.trim().is_empty() {
+            "(no description)".to_string()
+        } else {
+            line.description.clone()
+        };
+        items.push((description, hours));
+    }
+    let billed_hours: f64 = items.iter().map(|(_, h)| h).sum();
+    let rate = document.project.hourly_rate_cents as f64 / 100.0;
+    let month = document
+        .invoice
+        .issue_date
+        .get(..7)
+        .unwrap_or(&document.invoice.issue_date);
+    let period = domain::format_month_label(month, false);
+    let number = document
+        .invoice
+        .number
+        .clone()
+        .unwrap_or_else(|| format!("Draft {}", document.invoice.id));
+    let mut json = String::new();
+    json.push_str("{\n");
+    json.push_str(&format!(
+        "  \"from\": \"{}\",\n  \"to\": \"{}\",\n  \"period\": \"{}\",\n  \"project\": \"{}\",\n  \"repository\": \"{}\",\n  \"rate\": {:.2},\n  \"actualHours\": {:.2},\n  \"billedHours\": {:.2},\n  \"note\": \"{}\",\n  \"items\": [\n",
+        json_escape(&document.business_name),
+        json_escape(&document.client.name),
+        json_escape(&period),
+        json_escape(&document.project.name),
+        json_escape(&document.project.name),
+        rate,
+        billed_hours,
+        billed_hours,
+        json_escape(&format!(
+            "Invoice {} issued {} due {}. Generated from Pockets.",
+            number, document.invoice.issue_date, document.invoice.due_date
+        )),
+    ));
+    for (i, (description, hours)) in items.iter().enumerate() {
+        json.push_str(&format!(
+            "    {{ \"description\": \"{}\", \"actual\": {:.2}, \"billed\": {:.2} }}{}",
+            json_escape(description),
+            hours,
+            hours,
+            if i + 1 == items.len() { "\n" } else { ",\n" }
+        ));
+    }
+    json.push_str("  ]\n}\n");
+    Ok(json)
+}
+
 fn invoice_html(
     document: &storage::InvoiceDocument,
     entries: &[domain::TimeEntry],
@@ -6825,6 +6947,68 @@ mod text_edit_tests {
         assert_eq!(format_hms(0), "0:00:00");
         assert_eq!(format_hms(111), "0:01:51");
         assert_eq!(format_hms(3 * 3600 + 54 * 60 + 48), "3:54:48");
+    }
+
+    #[test]
+    fn nuvems_json_round_trips_hourly_and_rejects_fixed_price() {
+        let doc = |lines: Vec<domain::InvoiceLine>| storage::InvoiceDocument {
+            invoice: storage::Invoice {
+                id: 1,
+                client_id: 1,
+                project_id: 1,
+                number: Some("INV-0001".to_string()),
+                status: domain::InvoiceStatus::Sent,
+                issue_date: "2026-11-01".to_string(),
+                due_date: "2026-12-01".to_string(),
+                total_cents: 17_500,
+                currency: "USD".to_string(),
+            },
+            client: storage::Client {
+                id: 1,
+                name: "Nuvems".to_string(),
+                contact: String::new(),
+                address: String::new(),
+                payment_terms_days: 30,
+            },
+            project: domain::Project {
+                id: 1,
+                client_id: 1,
+                name: "Reborn".to_string(),
+                billing: domain::BillingType::Hourly,
+                hourly_rate_cents: 3_500,
+                status: domain::ProjectStatus::Active,
+            },
+            currency: "USD".to_string(),
+            business_name: "Christian Perez Villanueva".to_string(),
+            business_address: String::new(),
+            business_contact: String::new(),
+            lines,
+        };
+        let hourly = doc(vec![
+            domain::InvoiceLine {
+                source: domain::LineSource::TimeEntry(1),
+                description: "fix \"quote\" \\ slash".to_string(),
+                quantity_seconds: Some(3_600),
+                amount_cents: 3_500,
+            },
+            domain::InvoiceLine {
+                source: domain::LineSource::TimeEntry(2),
+                description: "second".to_string(),
+                quantity_seconds: Some(1_800),
+                amount_cents: 1_750,
+            },
+        ]);
+        let json = nuvems_json(&hourly).unwrap();
+        assert!(json.contains("\"period\": \"November 2026\""));
+        assert!(json.contains("\"billedHours\": 1.50"));
+        assert!(json.contains("\\\"quote\\\" \\\\ slash"));
+        let fixed = doc(vec![domain::InvoiceLine {
+            source: domain::LineSource::Milestone(9),
+            description: "phase".to_string(),
+            quantity_seconds: None,
+            amount_cents: 50_000,
+        }]);
+        assert!(nuvems_json(&fixed).is_err());
     }
 }
 
