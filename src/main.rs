@@ -5,15 +5,17 @@ mod ui;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
+    ops::Range,
     path::PathBuf,
     time::Duration,
 };
 
 use chrono::TimeZone;
 use gpui::{
-    App, Application, AssetSource, AsyncWindowContext, Context, FocusHandle, FontWeight,
-    InteractiveElement, KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton, Render,
-    SharedString, SystemMenuType, Window, WindowOptions, actions, div, prelude::*, px, rgb, rgba,
+    AnyElement, App, Application, AssetSource, AsyncWindowContext, ClipboardItem, Context,
+    FocusHandle, FontWeight, HighlightStyle, InteractiveElement, KeyBinding, KeyDownEvent, Menu,
+    MenuItem, MouseButton, Render, SharedString, StyledText, SystemMenuType, Window, WindowOptions,
+    actions, div, prelude::*, px, rgb, rgba,
 };
 
 actions!(pockets, [ToggleFullscreen, Quit]);
@@ -85,6 +87,7 @@ struct Shell {
     page: Page,
     active_field: Option<Field>,
     text_cursor: usize,
+    text_selection: Option<Range<usize>>,
     error: Option<String>,
     status: Option<String>,
 
@@ -190,6 +193,33 @@ fn delete_at(value: &mut String, cursor: usize) -> (usize, bool) {
     (cursor, true)
 }
 
+fn clamp_selection(value: &str, selection: Option<Range<usize>>) -> Option<Range<usize>> {
+    let range = selection?;
+    let start = clamp_char_boundary(value, range.start);
+    let end = clamp_char_boundary(value, range.end);
+    (start < end).then_some(start..end)
+}
+
+fn replace_text_in_selection(
+    value: &mut String,
+    cursor: usize,
+    selection: Option<Range<usize>>,
+    text: &str,
+) -> usize {
+    if let Some(range) = clamp_selection(value, selection) {
+        value.replace_range(range.clone(), text);
+        range.start + text.len()
+    } else {
+        insert_text_at(value, cursor, text)
+    }
+}
+
+fn delete_selection(value: &mut String, selection: Option<Range<usize>>) -> Option<usize> {
+    let range = clamp_selection(value, selection)?;
+    value.replace_range(range.clone(), "");
+    Some(range.start)
+}
+
 impl Shell {
     fn new(
         store: Option<storage::Store>,
@@ -232,6 +262,7 @@ impl Shell {
             },
             active_field: None,
             text_cursor: 0,
+            text_selection: None,
             error: None,
             status: None,
             business_name,
@@ -439,9 +470,27 @@ impl Shell {
         }
     }
 
+    fn focus_field(&mut self, field: Field, cursor: usize) {
+        self.active_field = Some(field);
+        self.text_cursor = clamp_char_boundary(self.field_value(field), cursor);
+        self.text_selection = None;
+    }
+
+    fn blur_field(&mut self) {
+        self.active_field = None;
+        self.text_selection = None;
+    }
+
+    fn selected_range(&self, field: Field) -> Option<Range<usize>> {
+        if self.active_field != Some(field) {
+            return None;
+        }
+        clamp_selection(self.field_value(field), self.text_selection.clone())
+    }
+
     fn navigate_to(&mut self, page: Page) {
         self.page = page;
-        self.active_field = None;
+        self.blur_field();
         self.confirm_cancel_invoice = false;
     }
 
@@ -468,6 +517,7 @@ impl Shell {
             };
             if let Some(page) = target {
                 self.navigate_to(page);
+                cx.stop_propagation();
                 cx.notify();
                 return;
             }
@@ -475,19 +525,71 @@ impl Shell {
         let Some(field) = self.active_field else {
             return;
         };
-        self.text_cursor = self.text_cursor.min(self.field_value(field).len());
-        // Paste with Cmd+V (macOS) or Ctrl+V (other platforms).
-        if key == "v" && shortcut_mod {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let pasted: String = text.replace(['\n', '\r'], " ").into();
-                let pasted: String = pasted.chars().filter(|c| !c.is_control()).collect();
-                if !pasted.is_empty() {
-                    let cursor = self.text_cursor;
-                    self.text_cursor = insert_text_at(self.field_value_mut(field), cursor, &pasted);
+        self.text_cursor = clamp_char_boundary(self.field_value(field), self.text_cursor);
+        self.text_selection = clamp_selection(self.field_value(field), self.text_selection.clone());
+        // Input editing shortcuts support both Cmd (macOS) and Ctrl across platforms.
+        if shortcut_mod {
+            match key.as_str() {
+                "a" => {
+                    let len = self.field_value(field).len();
+                    self.text_cursor = len;
+                    self.text_selection = (len > 0).then_some(0..len);
+                    cx.stop_propagation();
                     cx.notify();
+                    return;
                 }
+                "c" => {
+                    if let Some(range) = self.selected_range(field) {
+                        let selected = self.field_value(field)[range].to_string();
+                        cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "x" => {
+                    if let Some(range) = self.selected_range(field) {
+                        let selected = self.field_value(field)[range.clone()].to_string();
+                        cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                        self.field_value_mut(field).replace_range(range.clone(), "");
+                        self.text_cursor = range.start;
+                        self.text_selection = None;
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let pasted: String = text.replace(['\n', '\r'], " ");
+                        let pasted: String = pasted.chars().filter(|c| !c.is_control()).collect();
+                        if !pasted.is_empty() {
+                            let cursor = self.text_cursor;
+                            let selection = self.text_selection.take();
+                            self.text_cursor = replace_text_in_selection(
+                                self.field_value_mut(field),
+                                cursor,
+                                selection,
+                                &pasted,
+                            );
+                            cx.notify();
+                        }
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
             }
-            return;
+        }
+        if matches!(key.as_str(), "backspace" | "delete" | "del")
+            && self.text_selection.is_some()
+        {
+            let selection = self.text_selection.take();
+            if let Some(next_cursor) = delete_selection(self.field_value_mut(field), selection) {
+                self.text_cursor = next_cursor;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
         }
         match key.as_str() {
             "backspace" => {
@@ -507,52 +609,98 @@ impl Shell {
                 }
             }
             "left" | "arrowleft" => {
-                let cursor = self.text_cursor;
-                self.text_cursor = previous_char_boundary(self.field_value(field), cursor);
+                if let Some(range) = self.text_selection.take() {
+                    self.text_cursor = range.start;
+                } else {
+                    let cursor = self.text_cursor;
+                    self.text_cursor = previous_char_boundary(self.field_value(field), cursor);
+                }
                 cx.notify();
             }
             "right" | "arrowright" => {
-                let cursor = self.text_cursor;
-                self.text_cursor = next_char_boundary(self.field_value(field), cursor);
+                if let Some(range) = self.text_selection.take() {
+                    self.text_cursor = range.end;
+                } else {
+                    let cursor = self.text_cursor;
+                    self.text_cursor = next_char_boundary(self.field_value(field), cursor);
+                }
                 cx.notify();
             }
             "home" => {
+                self.text_selection = None;
                 self.text_cursor = 0;
                 cx.notify();
             }
             "end" => {
+                self.text_selection = None;
                 self.text_cursor = self.field_value(field).len();
                 cx.notify();
             }
             "enter" | "tab" | "escape" => {
-                self.active_field = None;
+                self.blur_field();
                 cx.notify();
             }
             _ => {
-                if let Some(text) = event.keystroke.key_char.as_ref().map(ToString::to_string) {
-                    if !text.is_empty() && !text.chars().any(char::is_control) {
-                        let cursor = self.text_cursor;
-                        self.text_cursor =
-                            insert_text_at(self.field_value_mut(field), cursor, &text);
-                        cx.notify();
-                    }
+                let modifier_chord = (event.keystroke.modifiers.control
+                    || event.keystroke.modifiers.platform)
+                    && !event.keystroke.modifiers.alt;
+                if !modifier_chord
+                    && let Some(text) = event.keystroke.key_char.as_ref().map(ToString::to_string)
+                    && !text.is_empty()
+                    && !text.chars().any(char::is_control)
+                {
+                    let cursor = self.text_cursor;
+                    let selection = self.text_selection.take();
+                    self.text_cursor = replace_text_in_selection(
+                        self.field_value_mut(field),
+                        cursor,
+                        selection,
+                        &text,
+                    );
+                    cx.notify();
                 }
             }
         }
     }
 
-    fn text_field(&self, label: &str, field: Field, cx: &Context<Self>) -> impl IntoElement {
-        let value = self.field_value(field).to_string();
-        let has_value = !value.is_empty();
-        let active = self.active_field == Some(field);
-        let cursor = clamp_char_boundary(&value, self.text_cursor);
-        let text = if active {
-            format!("{}▏{}", &value[..cursor], &value[cursor..])
-        } else if value.is_empty() {
-            "Type here…".to_string()
+    fn render_input_text(
+        &self,
+        field: Field,
+        placeholder: &'static str,
+        dark_surface: bool,
+    ) -> AnyElement {
+        let value = self.field_value(field);
+        if self.active_field == Some(field) {
+            if let Some(range) = self.selected_range(field) {
+                let (selection_bg, selection_fg) = if dark_surface {
+                    (rgb(ui::SIDEBAR_ACCENT), rgb(0x0d211d))
+                } else {
+                    (rgb(ui::PRIMARY), rgb(ui::SIDEBAR_TEXT))
+                };
+                return StyledText::new(value.to_string())
+                    .with_highlights([(
+                        range,
+                        HighlightStyle {
+                            background_color: Some(selection_bg.into()),
+                            color: Some(selection_fg.into()),
+                            ..Default::default()
+                        },
+                    )])
+                    .into_any_element();
+            }
+            let cursor = clamp_char_boundary(value, self.text_cursor);
+            return format!("{}▏{}", &value[..cursor], &value[cursor..]).into_any_element();
+        }
+        if value.is_empty() {
+            placeholder.into_any_element()
         } else {
-            value
-        };
+            value.to_string().into_any_element()
+        }
+    }
+
+    fn text_field(&self, label: &str, field: Field, cx: &Context<Self>) -> impl IntoElement {
+        let has_value = !self.field_value(field).is_empty();
+        let active = self.active_field == Some(field);
         let input = ui::input_box(active)
             .id(("field-input", field as usize))
             .debug_selector(move || format!("field-input-{}", field as usize))
@@ -561,12 +709,11 @@ impl Shell {
             } else {
                 rgb(0x7d8d87)
             })
-            .child(div().truncate().child(text))
+            .child(div().truncate().child(self.render_input_text(field, "Type here…", false)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
-                    this.active_field = Some(field);
-                    this.text_cursor = this.field_value(field).len();
+                    this.focus_field(field, this.field_value(field).len());
                     this.focus_root(window);
                     cx.notify();
                 }),
@@ -587,8 +734,7 @@ impl Shell {
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
                     this.field_value_mut(field).clear();
-                    this.active_field = Some(field);
-                    this.text_cursor = 0;
+                    this.focus_field(field, 0);
                     this.focus_root(window);
                     cx.notify();
                 }),
@@ -791,7 +937,7 @@ impl Shell {
                 self.currency = currency;
                 self.invoice_prefix = prefix;
                 self.page = Page::Overview;
-                self.active_field = None;
+                self.blur_field();
                 self.error = None;
                 self.status = Some("Business and invoice settings saved.".to_string());
             }
@@ -850,7 +996,7 @@ impl Shell {
                 self.client_contact.clear();
                 self.client_address.clear();
                 self.payment_terms = "30".to_string();
-                self.active_field = None;
+                self.blur_field();
                 self.refresh();
                 self.selected_client_id = Some(id);
                 self.error = None;
@@ -872,7 +1018,7 @@ impl Shell {
             self.client_contact = client.contact;
             self.client_address = client.address;
             self.payment_terms = client.payment_terms_days.to_string();
-            self.active_field = None;
+            self.blur_field();
             self.error = None;
         }
     }
@@ -883,7 +1029,7 @@ impl Shell {
         self.client_contact.clear();
         self.client_address.clear();
         self.payment_terms = "30".to_string();
-        self.active_field = None;
+        self.blur_field();
         self.error = None;
     }
 
@@ -944,7 +1090,7 @@ impl Shell {
             self.project_name = project.name;
             self.project_rate = format_amount_input(project.hourly_rate_cents);
             self.project_billing = project.billing;
-            self.active_field = None;
+            self.blur_field();
             self.error = None;
         }
     }
@@ -986,7 +1132,7 @@ impl Shell {
                 self.project_name.clear();
                 self.project_rate = "100.00".to_string();
                 self.project_billing = domain::BillingType::Hourly;
-                self.active_field = None;
+                self.blur_field();
                 self.refresh();
                 self.selected_project_id = Some(id);
                 self.error = None;
@@ -1001,7 +1147,7 @@ impl Shell {
         self.project_name.clear();
         self.project_rate = "100.00".to_string();
         self.project_billing = domain::BillingType::Hourly;
-        self.active_field = None;
+        self.blur_field();
         self.error = None;
     }
 
@@ -1171,7 +1317,7 @@ impl Shell {
                         .map(|project| project.client_id);
                 }
                 self.timer_description.clear();
-                self.active_field = None;
+                self.blur_field();
                 self.refresh();
                 if let Some(timer) = &self.running_timer {
                     self.selected_project_id = Some(timer.project_id);
@@ -1222,7 +1368,7 @@ impl Shell {
                 self.active_field,
                 Some(Field::ManualEndDate | Field::ManualEnd)
             ) {
-                self.active_field = None;
+                self.blur_field();
             }
         } else {
             if let (Ok(start), Ok(secs)) = (
@@ -1234,7 +1380,7 @@ impl Shell {
                 self.manual_end = format_edit_time_local(end);
             }
             if self.active_field == Some(Field::ManualDuration) {
-                self.active_field = None;
+                self.blur_field();
             }
         }
         self.manual_use_duration = use_duration;
@@ -1368,7 +1514,7 @@ impl Shell {
             self.manual_end = format_edit_time_local(end);
             self.manual_duration = domain::format_edit_duration(end.saturating_sub(entry.start_at));
             self.manual_billable = entry.billable;
-            self.active_field = None;
+            self.blur_field();
             self.error = None;
         }
     }
@@ -1386,7 +1532,7 @@ impl Shell {
         self.manual_end = "10:00".to_string();
         self.manual_duration = "1h".to_string();
         self.manual_billable = true;
-        self.active_field = None;
+        self.blur_field();
         self.error = None;
     }
 
@@ -1434,7 +1580,7 @@ impl Shell {
                     self.manual_end = "10:00".to_string();
                     self.manual_duration = "1h".to_string();
                     self.manual_billable = true;
-                    self.active_field = None;
+                    self.blur_field();
                 }
                 if self.selected_timeline_id == Some(id) {
                     self.selected_timeline_id = None;
@@ -1854,18 +2000,11 @@ impl Shell {
             );
         }
 
-        let value = self.timer_description.clone();
+        let has_value = !self.timer_description.is_empty();
         let active = self.active_field == Some(Field::TimerDescription);
-        let cursor = clamp_char_boundary(&value, self.text_cursor);
-        let text = if active {
-            format!("{}▏{}", &value[..cursor], &value[cursor..])
-        } else if value.is_empty() {
-            "What are you working on?".to_string()
-        } else {
-            value.clone()
-        };
         let input = div()
             .id("overview-timer-desc")
+            .debug_selector(|| "overview-timer-desc".to_string())
             .flex_grow()
             .min_w_0()
             .px_3()
@@ -1883,19 +2022,25 @@ impl Shell {
                 rgba(0xffffff0a)
             })
             .text_size(px(13.))
-            .text_color(if !value.is_empty() || active {
+            .text_color(if has_value || active {
                 rgb(0xffffff)
             } else {
                 rgb(ui::SIDEBAR_SECTION)
             })
             .cursor_text()
             .truncate()
-            .child(text)
+            .child(self.render_input_text(
+                Field::TimerDescription,
+                "What are you working on?",
+                true,
+            ))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    this.active_field = Some(Field::TimerDescription);
-                    this.text_cursor = this.field_value(Field::TimerDescription).len();
+                    this.focus_field(
+                        Field::TimerDescription,
+                        this.field_value(Field::TimerDescription).len(),
+                    );
                     this.focus_root(window);
                     cx.notify();
                 }),
@@ -3212,31 +3357,29 @@ impl Shell {
                     );
                 }
 
-                let value = self.timer_description.clone();
-                let has_value = !value.is_empty();
+                let has_value = !self.timer_description.is_empty();
                 let active = self.active_field == Some(Field::TimerDescription);
-                let cursor = clamp_char_boundary(&value, self.text_cursor);
-                let text = if active {
-                    format!("{}▏{}", &value[..cursor], &value[cursor..])
-                } else if value.is_empty() {
-                    "What are you working on?".to_string()
-                } else {
-                    value
-                };
                 let timer_input = ui::input_box(active)
                     .id(("field-input", Field::TimerDescription as usize))
+                    .debug_selector(|| "time-timer-desc".to_string())
                     .bg(rgb(ui::INPUT_BG))
                     .text_color(if has_value || active {
                         rgb(0x203a34)
                     } else {
                         rgb(0x7d8d87)
                     })
-                    .child(div().truncate().child(text))
+                    .child(div().truncate().child(self.render_input_text(
+                        Field::TimerDescription,
+                        "What are you working on?",
+                        false,
+                    )))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
-                            this.active_field = Some(Field::TimerDescription);
-                            this.text_cursor = this.field_value(Field::TimerDescription).len();
+                            this.focus_field(
+                                Field::TimerDescription,
+                                this.field_value(Field::TimerDescription).len(),
+                            );
                             this.focus_root(window);
                             cx.notify();
                         }),
@@ -3252,8 +3395,7 @@ impl Shell {
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
                                     this.field_value_mut(Field::TimerDescription).clear();
-                                    this.active_field = Some(Field::TimerDescription);
-                                    this.text_cursor = 0;
+                                    this.focus_field(Field::TimerDescription, 0);
                                     this.focus_root(window);
                                     cx.notify();
                                 }),
@@ -6943,6 +7085,25 @@ mod text_edit_tests {
     }
 
     #[test]
+    fn selection_clamp_replace_and_delete_respect_unicode_boundaries() {
+        let value = "café";
+        assert_eq!(clamp_selection(value, Some(0..10)), Some(0..value.len()));
+        assert_eq!(clamp_selection(value, Some(4..4)), None);
+        assert_eq!(clamp_selection("", Some(0..2)), None);
+
+        let mut text = "café".to_string();
+        let len = text.len();
+        let cursor = replace_text_in_selection(&mut text, 4, Some(0..len), "tea");
+        assert_eq!(text, "tea");
+        assert_eq!(cursor, 3);
+
+        let len = text.len();
+        assert_eq!(delete_selection(&mut text, Some(0..len)), Some(0));
+        assert!(text.is_empty());
+        assert_eq!(delete_selection(&mut text, None), None);
+    }
+
+    #[test]
     fn hms_matches_toggl_reference_format() {
         assert_eq!(format_hms(0), "0:00:00");
         assert_eq!(format_hms(111), "0:01:51");
@@ -9333,6 +9494,173 @@ mod ui_click_tests {
             let s = shell.read(cx);
             assert!(!s.manual_use_duration);
             assert_eq!(s.manual_end, "10:00");
+        });
+    }
+
+    #[test]
+    fn ctrl_a_selects_all_text_inside_inputs_and_supports_editing_shortcuts() {
+        let mut cx = TestAppContext::single();
+        let (shell, mut visual) = open_shell(&mut cx);
+
+        // 1) Standard form input (`text_field`): Ctrl+A selects all, typing replaces it.
+        click(&mut visual, FORM_CLICK_X, FIELD_BUSINESS_NAME_Y);
+        visual.simulate_input("Acme Studio");
+        visual.run_until_parked();
+
+        visual.simulate_keystrokes("ctrl-a");
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.active_field, Some(Field::BusinessName));
+            assert_eq!(s.selected_range(Field::BusinessName), Some(0..11));
+        });
+
+        // Typing replaces the whole selection rather than appending.
+        visual.simulate_input("Northwind");
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.business_name, "Northwind");
+            assert_eq!(s.selected_range(Field::BusinessName), None);
+            assert_eq!(s.text_cursor, 9);
+        });
+
+        // 2) Ctrl+A + Ctrl+C copies, Ctrl+A + Backspace clears, Ctrl+V pastes back.
+        visual.simulate_keystrokes("ctrl-a");
+        visual.simulate_keystrokes("ctrl-c");
+        visual.simulate_keystrokes("backspace");
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.business_name, "");
+            assert_eq!(s.selected_range(Field::BusinessName), None);
+            assert_eq!(s.text_cursor, 0);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                Some("Northwind")
+            );
+        });
+
+        visual.simulate_input("Temp");
+        visual.simulate_keystrokes("ctrl-a");
+        visual.simulate_keystrokes("ctrl-v");
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.business_name, "Northwind");
+            assert_eq!(s.selected_range(Field::BusinessName), None);
+        });
+
+        // 3) Ctrl+A + Ctrl+X cuts, Cmd+A also selects all, Left/Right collapse selection.
+        visual.simulate_keystrokes("ctrl-a");
+        visual.simulate_keystrokes("ctrl-x");
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.business_name, "");
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()).as_deref(),
+                Some("Northwind")
+            );
+        });
+
+        // Ctrl+A on empty field leaves selection empty and does not break typing.
+        visual.simulate_keystrokes("ctrl-a");
+        visual.simulate_input("Beta");
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.business_name, "Beta");
+            assert_eq!(s.selected_range(Field::BusinessName), None);
+        });
+
+        visual.simulate_keystrokes("cmd-a");
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert_eq!(shell.read(cx).selected_range(Field::BusinessName), Some(0..4));
+        });
+        visual.simulate_keystrokes("left");
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.selected_range(Field::BusinessName), None);
+            assert_eq!(s.text_cursor, 0);
+        });
+
+        visual.simulate_keystrokes("ctrl-a");
+        visual.simulate_keystrokes("right");
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.selected_range(Field::BusinessName), None);
+            assert_eq!(s.text_cursor, 4);
+        });
+
+        // Clicking another field clears any existing selection.
+        visual.simulate_keystrokes("ctrl-a");
+        click(&mut visual, FORM_CLICK_X, FIELD_BUSINESS_ADDRESS_Y);
+        visual.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.active_field, Some(Field::BusinessAddress));
+            assert_eq!(s.text_selection, None);
+        });
+
+        // 4) Overview dark timer strip input and Time page timer input also support Ctrl+A.
+        visual.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.business_name = "Acme Studio".to_string();
+                shell.save_settings();
+                shell.client_name = "Northwind".to_string();
+                shell.save_client();
+                shell.project_name = "Website".to_string();
+                shell.project_rate = "120.00".to_string();
+                shell.create_project();
+                cx.notify();
+            });
+        });
+        visual.run_until_parked();
+
+        visual.simulate_keystrokes("ctrl-1");
+        visual.run_until_parked();
+        let overview_bounds = visual
+            .debug_bounds("overview-timer-desc")
+            .expect("overview-timer-desc");
+        let overview_center = overview_bounds.center();
+        click(&mut visual, f32::from(overview_center.x), f32::from(overview_center.y));
+        visual.simulate_input("Design review");
+        visual.simulate_keystrokes("ctrl-a");
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.active_field, Some(Field::TimerDescription));
+            assert_eq!(s.selected_range(Field::TimerDescription), Some(0..13));
+        });
+        visual.simulate_keystrokes("delete");
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert_eq!(shell.read(cx).timer_description, "");
+        });
+
+        visual.simulate_keystrokes("ctrl-2");
+        visual.run_until_parked();
+        let time_bounds = visual
+            .debug_bounds("time-timer-desc")
+            .expect("time-timer-desc");
+        let time_center = time_bounds.center();
+        click(&mut visual, f32::from(time_center.x), f32::from(time_center.y));
+        visual.simulate_input("Deep work");
+        visual.simulate_keystrokes("ctrl-a");
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert_eq!(
+                shell.read(cx).selected_range(Field::TimerDescription),
+                Some(0..9)
+            );
+        });
+        visual.simulate_input("Pairing");
+        visual.run_until_parked();
+        visual.update(|_, cx| {
+            assert_eq!(shell.read(cx).timer_description, "Pairing");
         });
     }
 
